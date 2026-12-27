@@ -11,7 +11,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
-from .qbit import tracker_host, redact_message
+from .qbit import BatchRejected, tracker_host, redact_message
 from .torrent_reader import TorrentReader
 
 
@@ -80,6 +80,8 @@ class TransmissionClient(TorrentReader):
                 if version.split('.')[0].isdigit() and int(version.split('.')[0]) >= 6:
                     self.modern = True
                 continue
+            if response.status_code == 413:
+                raise BatchRejected('Transmission 请求过大')
             if response.status_code in (401, 403):
                 raise RuntimeError('Transmission 认证或访问限制未通过，请检查账号、密码及 RPC 白名单')
             if response.status_code != 200:
@@ -421,7 +423,7 @@ class TransmissionClient(TorrentReader):
         if not hashes:
             return {}
         rows = self.torrent_rows(
-            ['hashString', 'status', 'percentDone', 'leftUntilDone', 'recheckProgress', 'error', 'errorString', 'name', 'downloadDir'],
+            ['hashString', 'status', 'percentDone', 'leftUntilDone', 'recheckProgress', 'error', 'errorString', 'name', 'downloadDir', 'addedDate'],
             hashes,
         )
         return {str(row.get('hash_string', '')).lower(): row for row in rows if row.get('hash_string')}
@@ -438,15 +440,22 @@ class TransmissionClient(TorrentReader):
                 args['labels'] = clean_tags
             self.rpc('torrent-add', args)
             added += 1
+        added_hashes = []
         for _, b64 in files:
             args = {'metainfo': b64, 'paused': bool(paused)}
             if save_path:
                 args['download-dir'] = save_path
             if clean_tags:
                 args['labels'] = clean_tags
-            self.rpc('torrent-add', args)
+            receipt = self.rpc('torrent-add', args)
+            if 'torrent_duplicate' in receipt:
+                continue
+            created = receipt.get('torrent_added', {}).get('hash_string')
+            if not created:
+                raise RuntimeError('Transmission 未确认新建任务')
+            added_hashes.append(str(created).lower())
             added += 1
-        return {'added': added}
+        return {'added': added, 'added_hashes': added_hashes}
 
     def update_labels(self, hashes, *, action, tags=(), old_tag='', new_tag=''):
         rows = self.torrent_rows(['hashString', 'labels'], hashes)

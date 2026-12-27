@@ -389,14 +389,19 @@ class TransferExecuteRequest(BaseModel):
     tr_start_cmd: str = Field(default='', max_length=300)
 
 
-class TransferCleanupFailedRequest(BaseModel):
+class TransferCleanupRequest(BaseModel):
+    report_id: str = Field(default='', max_length=64)
+    source_id: str = Field(default='qb', max_length=40)
     target_id: str = Field(default='transmission', max_length=40)
     hashes: list[str] = Field(default_factory=list, max_length=50000)
 
 
-class TransferCleanupSourceRequest(BaseModel):
-    source_id: str = Field(default='qb', max_length=40)
-    hashes: list[str] = Field(default_factory=list, max_length=50000)
+class TransferCleanupFailedRequest(TransferCleanupRequest):
+    pass
+
+
+class TransferCleanupSourceRequest(TransferCleanupRequest):
+    pass
 
 
 class TransferResetLedgerRequest(BaseModel):

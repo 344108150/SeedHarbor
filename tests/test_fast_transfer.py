@@ -25,7 +25,7 @@ def _multi_file_torrent(name: str, files: list[tuple[list[str], int]]) -> bytes:
 
 class _FakeQB:
     def __init__(self, conn, tasks, raw_map):
-        self.tasks = tasks
+        self.tasks = [dict({'amount_left': 0, 'added_on': 100}, **task) for task in tasks]
         self.raw_map = raw_map
         self.paused = []
         self.deleted = []
@@ -34,13 +34,16 @@ class _FakeQB:
         return 'v4.6.5'
 
     def infos(self):
-        return [t for t in self.tasks if t['hash'] not in self.deleted]
+        return [dict(task) for task in self.tasks if task['hash'] not in self.deleted]
 
     def export_torrent(self, h):
         return self.raw_map[h]
 
     def pause_tasks(self, hashes):
         self.paused.extend(hashes)
+        for task in self.tasks:
+            if task['hash'] in hashes:
+                task['state'] = 'pausedUP'
 
     def delete_tasks(self, hashes):
         self.deleted.extend(hashes)
@@ -61,13 +64,14 @@ class _FakeTR:
 
     def login(self):
         if not self.state.online:
-            raise RuntimeError('connection refused')
+            raise ConnectionRefusedError('connection refused')
         return '4.0.5'
 
     def torrent_rows(self, fields, hashes=None):
         if not self.state.online:
             raise RuntimeError('connection refused')
-        return list(self.state.rows)
+        return [dict(row, added_date=123) for row in self.state.rows
+                if hashes is None or 'tr:' + row['hash_string'] in hashes]
 
     def close(self):
         pass
@@ -264,6 +268,76 @@ def test_fast_transfer_closes_source_if_target_init_fails():
     assert not source.paused and not source.deleted
 
 
+@pytest.mark.parametrize('case', ['stale', 'ignored', 'lost_stop', 'offline_after_start', 'skipped', 'missing_left', 'unknown_offline'])
+def test_fast_transfer_live_checks_and_recovery(case, monkeypatch):
+    conn = Connection(qb_url='http://qb.invalid', transmission_url='http://tr.invalid', ssh_host='mock.invalid')
+    hashes = [f'{number:040x}' for number in range(201 if case == 'stale' else 1)]
+    tasks = [dict(hash=ident, progress=1, state='uploading', save_path='/demo') for ident in hashes]
+    source = _FakeQB(conn, tasks, {ident: _single_file_torrent(ident, 100) for ident in hashes})
+    if case == 'missing_left':
+        source.tasks[0].pop('amount_left')
+    state, cancel, reports = _FakeTRState(), Event(), []
+    monkeypatch.setattr(fast_transfer.time, 'sleep', lambda seconds: None)
+
+    class Remote(_FakeSSH):
+        def run_cmd(self, cmd, **kwargs):
+            result = super().run_cmd(cmd, **kwargs)
+            if cmd == 'tr stop' and case == 'lost_stop':
+                raise TimeoutError('lost stop')
+            if cmd == 'tr start':
+                state.rows = [dict(hash_string=ident, percent_done=1, status=6, error=0, left_until_done=0)
+                              for ident in hashes]
+                if case == 'offline_after_start':
+                    state.online = False
+                    cancel.set()
+            return result
+
+        def inject_resume_bundle(self, config, bundle, **kwargs):
+            if case == 'skipped':
+                return dict(written=[], skipped=hashes)
+            return super().inject_resume_bundle(config, bundle, **kwargs)
+
+    class Target(_FakeTR):
+        def login(self):
+            if not state.online and case == 'unknown_offline':
+                raise RuntimeError('unable to authenticate')
+            return super().login()
+
+    remote = Remote(state, {ident: dict(ok=True, mtimes=[100]) for ident in hashes})
+    delete = source.delete_tasks
+
+    def remove(batch):
+        if case != 'ignored':
+            delete(batch)
+        if case == 'stale':
+            state.rows[-1]['status'] = 0
+
+    source.delete_tasks = remove
+    try:
+        fast_transfer.execute_fast_transfer(
+            connection=conn, source_id='qb', target_id='transmission', hashes=hashes, path_rules=[],
+            tr_config_dir='/stub', tr_stop_cmd='tr stop', tr_start_cmd='tr start', switch_mode='delete_source',
+            sync_tags=False, sync_category_as_label=False, extra_label='', skip_transferred=False,
+            qb_factory=lambda conn: source, tr_factory=lambda conn: Target(state), ssh_factory=lambda conn: remote,
+            ledger={}, save_ledger=lambda ledger: None, progress=lambda *args: None,
+            stop_grace_sec=0, on_report=reports.append, cancel_event=cancel)
+    except (TimeoutError, RuntimeError):
+        assert case in ('lost_stop', 'unknown_offline')
+    report = reports[-1]
+    assert source.deleted == (hashes[:200] if case == 'stale' else [])
+    assert report['summary']['ok'] == len(source.deleted)
+    if case == 'skipped':
+        assert not report['failed_tr_hashes'] and report['summary']['skip'] == 1
+    if case == 'missing_left':
+        assert not source.paused and not remote.cmds
+    if case in ('lost_stop', 'unknown_offline'):
+        assert not remote.injected and (state.online or report['recovery_errors'])
+    if case == 'offline_after_start':
+        assert report['recovery_errors'] and report['cancelled']
+    if case in ('ignored', 'stale'):
+        assert report['pending_source_hashes'] == [hashes[-1]]
+
+
 def test_fast_transfer_auto_restarts_tr_if_inject_fails():
     h_ok = '4' * 40
     tasks = [{'hash': h_ok, 'name': 'OK.mkv', 'size': 500, 'progress': 1.0, 'state': 'uploading', 'save_path': '/dl', 'tags': '', 'category': ''}]
@@ -364,6 +438,8 @@ def test_fast_transfer_checkpoints_and_cancellation(fault, monkeypatch):
     assert bool(report['recovery_errors']) == offline
     assert report['cancelled'] == fault.startswith('cancel')
     assert report['summary']['ok'] == len(qb.deleted)
+    if fault in ('cancel_delete', 'cancel_last_delete'):
+        assert report['counts_after']['source'] == len(qb.infos())
     assert set(report['pending_source_hashes']) == set(qb.paused) - set(qb.deleted)
     if fault == 'cancel_stat':
         assert not qb.paused and not qb.deleted

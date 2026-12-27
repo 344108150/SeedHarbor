@@ -256,6 +256,7 @@ class State:
                 'items': (self.transfer_report.get('items') or [])[:100],
             }]
         self.transfer_cancel = None
+        self.transfer_cleanup_active = False
         self.job_cancel = None
 
 
@@ -338,7 +339,7 @@ def idle_required():
     if state.shutting_down:
         raise HTTPException(409, '应用正在退出，请重新打开后操作')
     settings_writable_required()
-    if state.job and state.job["status"] == "running":
+    if state.transfer_cleanup_active or (state.job and state.job["status"] == "running"):
         raise HTTPException(409, "当前扫描或执行尚未结束")
 
 
@@ -776,7 +777,7 @@ def job():
 @app.post("/api/job/cancel")
 def cancel_job():
     with state.lock:
-        if not state.job or state.job.get('status') != 'running' or not state.job_cancel:
+        if not state.job or state.job.get('status') != 'running' or not state.job_cancel or state.job.get('finalizing'):
             raise HTTPException(409, '当前没有正在运行的后台任务')
         state.job_cancel.set()
         if state.transfer_cancel:
@@ -1516,16 +1517,24 @@ def _execute_reviewed_plan(plan, progress, qb):
         # Recheck after the potentially long preflight, immediately before the first write.
         if task_fingerprint(qb.infos()) != plan["task_fingerprint"]:
             raise ValueError("核对期间任务发生变化，已停止")
-        if plan["hashes"]:
-            task_op = begin_write('tasks', plan['hashes'], 0, 0, '移除已审核任务，保留全部文件')
-            qb.delete_tasks(plan["hashes"])
         selected = set(plan["hashes"])
+        if selected:
+            groups = qb.removal_groups(plan['hashes']).values() if isinstance(qb, DownloaderFleet) else [plan['hashes']]
+            for group in groups:
+                task_op = begin_write('tasks', group, len(report['removed_tasks']), len(selected), '移除已审核任务，保留全部文件')
+                qb.delete_tasks(group)
+                for ident in group:
+                    if ident in getattr(qb, 'confirmed_removed', ()):
+                        operations.confirm(report, task_op, ident)
+                checkpoint()
         remaining = [t for t in fresh["torrents"] if t["hash"] not in selected]
         expected = task_fingerprint(remaining)
         for _ in range(20):
             current = qb.infos()
-            for ident in sorted(selected - {t['hash'] for t in current}):
-                operations.confirm(report, task_op, ident)
+            absent = selected - {t['hash'] for t in current}
+            for operation in operations.pending(report):
+                for ident in sorted(absent.intersection(operation['pending'])):
+                    operations.confirm(report, operation, ident)
             checkpoint()
             if not selected & {t["hash"] for t in current}:
                 break
@@ -1700,8 +1709,14 @@ def execute_and_sync(plan, progress, confirm_protected=False, confirm_unmeasured
                 if state.snapshot:
                     store_snapshot({**state.snapshot, 'needs_refresh': True,
                                     'refresh_reason': '清理结果已保存，但自动同步未完成。请检查下载器连接后重试同步。'})
-            save('last_report.json', report)
-            save('execution-' + plan['id'] + '.json', report)
+            with state.lock:
+                if completed and state.job and state.job.get('kind') == 'execute' and state.job.get('status') == 'running':
+                    state.job['finalizing'] = True
+                    if state.job_cancel and state.job_cancel.is_set():
+                        report['status'] = 'cancelled'
+                        report['error'] = '清理已中断，已确认的操作和同步结果已保留。'
+            save('last_report.json', report, durable=True)
+            save('execution-' + plan['id'] + '.json', report, durable=True)
             if completed and report['status'] == 'done' and report['auto_sync']['status'] != 'cancelled':
                 _notify_cleanup(plan, report)
 

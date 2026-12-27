@@ -242,7 +242,7 @@ test('report search and failure filters include results beyond row 200', async (
   items[222].status = 'error';
   items[229].status = 'verify_failed';
   const { node, enter, requests } = transferPage({
-    last_report: { started_at: 1, items, failed_tr_hashes: ['222', '229'], paused_source_hashes: ['1'] },
+    last_report: { started_at: 1, report_id: 'test-report', items, failed_tr_hashes: ['222', '229'], paused_source_hashes: ['1'] },
   });
   await enter();
   for (let n = 0; n < 3; n++) step(node('report-pages'), 1);
@@ -259,5 +259,16 @@ test('report search and failure filters include results beyond row 200', async (
   const cleanup = node('cleanup-failed-btn');
   await cleanup.click({ currentTarget: cleanup });
   assert.equal(requests.at(-1).url, 'transfer/cleanup-failed');
+  assert.equal(requests.at(-1).args.report_id, 'test-report');
   assert.deepEqual([...requests.at(-1).args.hashes], ['229']);
+});
+
+test('legacy reports are read-only and cancelled imports show the unverified target', async () => {
+  const { node, enter } = transferPage({last_report: { started_at: 1, cancelled: true,
+    items: [{ hash: 'a', name: 'demo', status: 'pending' }], pending_target_hashes: ['a'],
+    failed_tr_hashes: ['a'], paused_source_hashes: ['a'] }});
+  await enter();
+  assert.match(node('report-summary').innerHTML, /目标任务待核对 1/);
+  assert.equal(node('cleanup-failed-btn').classList.hidden, true);
+  assert.equal(node('cleanup-source-btn').classList.hidden, true);
 });

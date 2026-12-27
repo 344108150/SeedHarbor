@@ -50,7 +50,7 @@ class _FakeHttpClient:
 class _FakeQB:
     def __init__(self, conn, tasks, *, version='v4.6.5', trackers=None, raw_torrents=None):
         self.conn = conn
-        self._tasks = tasks
+        self._tasks = [dict({'amount_left': 0}, **task) for task in tasks]
         self._version = version
         self._trackers = trackers or {}
         self._raw = raw_torrents or {}
@@ -61,7 +61,7 @@ class _FakeQB:
         return self._version
 
     def infos(self):
-        return list(self._tasks)
+        return [dict(task) for task in self._tasks if task['hash'] not in self.deleted]
 
     def export_torrent(self, h):
         return self._raw.get(h, _make_bencode_torrent(f'Release.{h[:6]}', 'https://tracker.example/announce'))
@@ -71,6 +71,9 @@ class _FakeQB:
 
     def pause_tasks(self, hashes):
         self.paused.extend(hashes)
+        for task in self._tasks:
+            if task['hash'] in hashes:
+                task['state'] = 'stoppedUP'
 
     def delete_tasks(self, hashes):
         self.deleted.extend(hashes)
@@ -90,19 +93,24 @@ class _FakeTR:
         self.started = []
         self.deleted = []
         self._polls = {}
+        self.loaded = set()
 
     def login(self):
         return '4.0.5'
 
     def torrent_rows(self, fields, hashes=None):
         if hashes is not None:
-            return [dict(hash_string=raw, percent_done=1.0, left_until_done=0, status=6, error=0)
-                    for raw in map(TransmissionClient.raw_hash, hashes) if raw in self.started]
-        return [{'hash_string': h, 'name': h, 'download_dir': '/data'} for h in self.existing]
+            return [dict(hash_string=raw, percent_done=1.0 if raw in self.started else 0,
+                         left_until_done=0, status=6 if raw in self.started else 0, error=0, added_date=123)
+                    for raw in map(TransmissionClient.raw_hash, hashes) if raw in self.loaded - set(self.deleted)]
+        return [{'hash_string': raw, 'name': raw, 'download_dir': '/data'}
+                for raw in (self.existing | self.loaded) - set(self.deleted)]
 
     def add_torrents(self, *, urls=(), files=(), save_path='', tags=(), paused=False):
         self.added.append({'files': files, 'save_path': save_path, 'tags': list(tags), 'paused': paused})
-        return {'added': len(files)}
+        added = [name.removesuffix('.torrent') for name, data in files]
+        self.loaded.update(added)
+        return {'added': len(files), 'added_hashes': added}
 
     def add_trackers(self, hashes, urls):
         raw = [TransmissionClient.raw_hash(h) for h in hashes]
@@ -121,7 +129,7 @@ class _FakeTR:
             else:
                 outcome = self.outcomes.get(h, {'percent_done': 1.0, 'error': 0, 'error_string': ''})
                 out[h] = {'hash_string': h, 'status': transfer.TR_STATUS_STOPPED, 'recheck_progress': 1.0,
-                          'left_until_done': 0, **outcome}
+                          'left_until_done': 0, 'added_date': 123, **outcome}
         return out
 
     def start_torrents(self, hashes):
@@ -267,9 +275,8 @@ def test_transfer_preview_and_execute_verify_gate():
     assert transfer.ledger_key('qb', 'transmission', h_ok) in ledger
 
     # Cleanup failed TR task (never deletes local data)
-    cleaned = transfer.cleanup_failed_tr(connection=conn, target_id='transmission', hashes=[h_fail], tr_factory=make_tr)
-    assert cleaned['removed'] == 1
-    assert fake_tr_holder['tr'].deleted == [h_fail]
+    cleaned = transfer.cleanup_failed_tr(connection=conn, report=report, hashes=[h_fail], tr_factory=lambda conn: tr_inst)
+    assert cleaned == tr_inst.deleted == [h_fail]
 
 
 def test_server_notifications_and_transfer_routes(tmp_path, monkeypatch):
@@ -510,6 +517,8 @@ def test_transfer_batched_delete_and_start_with_fallback():
     class _PartialFailQB(_FakeQB):
         def delete_tasks(self, hashes):
             delete_calls.append(list(hashes))
+            if len(hashes) > 1:
+                raise transfer.BatchRejected('request too large')
             if h2 in hashes:
                 raise RuntimeError('qb delete boom on h2')
             super().delete_tasks(hashes)
@@ -535,7 +544,7 @@ def test_transfer_batched_delete_and_start_with_fallback():
 def handover():
     ident = 'a' * 40
     conn = Connection(qb_url='http://qb.invalid', transmission_url='http://tr.invalid')
-    task = dict(hash=ident, name='Demo', progress=1, state='uploading', save_path='/demo')
+    task = dict(hash=ident, name='Demo', progress=1, state='uploading', save_path='/demo', added_on=100)
     source = _FakeQB(conn, [task])
     target = _FakeTR(conn)
     cancel = Event()
@@ -567,6 +576,109 @@ def test_incomplete_source_is_skipped(handover, fields):
     source._tasks[0].update(fields)
     assert run()['summary']['skip'] == 1
     assert not target.added and not source.paused
+
+
+@pytest.mark.parametrize('value', ['missing', None, False, '0', -1, 0.1])
+def test_source_needs_explicit_zero_bytes_in_preview_and_execution(handover, value):
+    run, source, target, *_ = handover
+    if value == 'missing':
+        source._tasks[0].pop('amount_left')
+    else:
+        source._tasks[0]['amount_left'] = value
+    preview = transfer.preview_transfer(connection=source.conn, source_id='qb', target_id='transmission',
+                                        path_rules=[], qb_factory=lambda conn: source, tr_factory=lambda conn: target)
+    assert preview['counts']['skip_incomplete'] == 1
+    assert run()['summary']['skip'] == 1 and not target.added
+
+
+@pytest.mark.parametrize('outcome', ['ignored', 'delayed', 'unavailable', 'lost_reply'])
+def test_source_removal_needs_observed_absence(handover, outcome):
+    run, source, _, _, ident, _ = handover
+    original = source.infos
+    attempts, reads, ledger = [], [], {}
+
+    def remove(hashes):
+        attempts.append(list(hashes))
+        if outcome == 'lost_reply':
+            source.deleted.extend(hashes)
+            raise TimeoutError()
+
+    def infos():
+        if attempts:
+            reads.append(True)
+            if outcome == 'unavailable':
+                raise TimeoutError()
+            if outcome == 'delayed' and len(reads) == 2:
+                source.deleted.append(ident)
+        return original()
+
+    source.delete_tasks, source.infos = remove, infos
+    report = run(ledger=ledger)
+    success = outcome in ('delayed', 'lost_reply')
+    assert attempts == [[ident]] and bool(ledger) == success
+    assert report['summary']['ok'] == int(success)
+    assert report['pending_source_hashes'] == ([] if success else [ident])
+
+
+def test_partial_batch_timeout_does_not_replay_or_remove_stale_target(handover):
+    run, source, target, _, first, _ = handover
+    second = 'b' * 40
+    source._tasks.append(dict(source._tasks[0], hash=second))
+    calls = []
+
+    def partial(hashes):
+        calls.append(list(hashes))
+        source.deleted.append(hashes[0])
+        if len(hashes) == 2:
+            target.started.remove(second)
+            raise TimeoutError()
+
+    source.delete_tasks = partial
+    report = run(hashes=[first, second], verify_concurrency=2)
+    assert calls == [[first, second]] and source.deleted == [first]
+    assert report['summary']['ok'] == 1 and report['pending_source_hashes'] == [second]
+
+
+def test_cancel_after_add_records_pending_target(handover):
+    run, source, target, cancel, ident, reports = handover
+    original = target.add_torrents
+
+    def interrupt(**kwargs):
+        result = original(**kwargs)
+        cancel.set()
+        return result
+
+    target.add_torrents = interrupt
+    report = run()
+    assert report['cancelled'] and not source.paused and not target.verified
+    assert reports[-1]['pending_target_hashes'] == [ident]
+    assert report['items'][0]['status'] == 'pending' and not report['failed_tr_hashes']
+
+
+def test_duplicate_add_never_claims_existing_target(handover):
+    run, source, target, *_ = handover
+    target.add_torrents = lambda **kwargs: {'added': 0, 'added_hashes': []}
+    report = run()
+    assert not target.verified and not source.paused and not report['failed_tr_hashes']
+    assert not report['summary']['ok']
+
+
+def test_lost_disable_reply_restores_session(handover):
+    run, _, target, *_ = handover
+    target.session = {'incomplete_dir_enabled': True}
+    settings = dict(target.session)
+
+    def rpc(method, params=None):
+        if method == 'session-get':
+            return dict(settings)
+        enabled = params['incomplete-dir-enabled']
+        settings['incomplete_dir_enabled'] = enabled
+        if not enabled:
+            raise TimeoutError()
+
+    target.rpc = rpc
+    report = run()
+    assert settings['incomplete_dir_enabled'] and not report['recovery_errors']
 
 
 def test_cancel_during_connection_does_not_touch_session(handover):
@@ -609,7 +721,11 @@ def test_handover_before_removal(handover, failure):
     def rows(fields, hashes=None):
         if hashes is None:
             return original(fields)
-        assert not source.deleted and target.started == [ident] and 'leftUntilDone' in fields
+        assert not source.deleted and 'leftUntilDone' in fields
+        if failure == 'start':
+            assert not target.started
+            return original(fields, hashes)
+        assert target.started == [ident]
         observed.append(True)
         if failure == 'missing':
             return []
@@ -652,6 +768,88 @@ def test_verify_only_remains_paused(handover):
     run, source, target, *_ = handover
     assert run(switch_mode='verify_only')['summary']['ok'] == 1
     assert not source.paused and not source.deleted and not target.started
+
+
+@pytest.fixture
+def manual_cleanup(tmp_path, monkeypatch, handover):
+    monkeypatch.setenv('QBCLEAN_DATA', str(tmp_path))
+    from qbclean import server
+    importlib.reload(server)
+    _, source, target, _, ident, _ = handover
+    server.state.connection = source.conn
+    monkeypatch.setattr(server, 'QBClient', lambda conn: source)
+    monkeypatch.setattr(server, 'TransmissionClient', lambda conn: target)
+    execute = transfer.execute_transfer
+    monkeypatch.setattr(transfer, 'execute_transfer', lambda **kwargs: execute(**kwargs, poll_interval=0))
+    with TestClient(server.app) as client:
+        def post(path, **params):
+            return client.post('/api/transfer/' + path, headers={'X-Local-Token': server.state.token}, json=params)
+
+        def start():
+            assert post('execute', hashes=[ident], switch_mode='pause_source').status_code == 200
+            for attempt in range(200):
+                if server.state.job['status'] != 'running':
+                    break
+                time.sleep(.01)
+            assert server.state.job['status'] == 'done'
+            return server.state.transfer_report.get('report_id', 'old-report')
+
+        yield server, source, target, ident, start, post
+
+
+@pytest.mark.parametrize('case', ['missing', 'running', 'readded', 'offline', 'foreign', 'rerouted', 'stale', 'ignored', 'ok'])
+def test_manual_source_cleanup_requires_live_pair_and_current_report(manual_cleanup, case):
+    server, source, target, ident, start, post = manual_cleanup
+    report_id = start()
+    request = dict(hashes=[ident], report_id=report_id, source_id='qb', target_id='transmission')
+    if case == 'missing':
+        target.deleted.append(ident)
+    elif case == 'running':
+        source._tasks[0]['state'] = 'uploading'
+    elif case == 'readded':
+        source._tasks[0]['added_on'] += 1
+    elif case == 'offline':
+        def offline(*args):
+            raise TimeoutError()
+        target.torrent_rows = offline
+    elif case == 'foreign':
+        request['hashes'].append('b' * 40)
+    elif case == 'rerouted':
+        server.state.connection.transmission_url = 'http://other.invalid'
+    elif case == 'stale':
+        request['report_id'] = 'stale'
+    elif case == 'ignored':
+        source.delete_tasks = lambda hashes: None
+    response = post('cleanup-source', **request)
+    if case == 'ok':
+        assert response.status_code == 200 and response.json()['removed'] == 1
+        assert source.deleted == [ident] and not server.state.transfer_report['paused_source_hashes']
+        assert post('cleanup-source', **request).status_code == 409
+    else:
+        assert response.status_code == 409 and not source.deleted
+        assert server.state.transfer_report['paused_source_hashes'] == [ident]
+
+
+@pytest.mark.parametrize('case', ['foreign', 'stale', 'recovered', 'replaced', 'ok'])
+def test_manual_failed_cleanup_only_removes_owned_failures(manual_cleanup, case):
+    server, _, target, ident, start, post = manual_cleanup
+    target.outcomes[ident] = dict(percent_done=.2, error=0, left_until_done=10)
+    request = dict(hashes=[ident], report_id=start())
+    if case == 'foreign':
+        request['hashes'] = ['b' * 40]
+    elif case == 'stale':
+        request['report_id'] = 'old-report'
+    elif case == 'recovered':
+        target.started.append(ident)
+    elif case == 'replaced':
+        rows = target.torrent_rows
+        target.torrent_rows = lambda *args: [dict(row, added_date=124) for row in rows(*args)]
+    response = post('cleanup-failed', **request)
+    assert response.status_code == (200 if case == 'ok' else 409)
+    assert target.deleted == ([ident] if case == 'ok' else [])
+    if case == 'ok':
+        assert not server.state.transfer_report['failed_tr_hashes']
+        assert post('cleanup-failed', **request).status_code == 409
 
 
 def test_transfer_partial_history_persisted_on_crash(tmp_path, monkeypatch):

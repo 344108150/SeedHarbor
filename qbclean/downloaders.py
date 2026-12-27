@@ -134,7 +134,7 @@ class DownloaderFleet(TorrentReader):
     def trackers(self, ident):
         return self.target(ident)[1].trackers(ident)
 
-    def delete_tasks(self, hashes):
+    def removal_groups(self, hashes):
         if not hashes:
             raise ValueError('未指定要移除的任务')
         groups = {}
@@ -142,7 +142,10 @@ class DownloaderFleet(TorrentReader):
         for ident in hashes:
             key, _ = self.target(ident)
             groups.setdefault(key, []).append(ident)
-        for key, ids in groups.items():
+        return groups
+
+    def delete_tasks(self, hashes):
+        for key, ids in self.removal_groups(hashes).items():
             client = self.clients[key]
             client.delete_tasks(ids)
             current = {t['hash'] for t in client.infos()}

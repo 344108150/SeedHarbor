@@ -570,6 +570,7 @@
     box.classList.remove('hidden');
     const s = report.summary || {};
     const pending = report.pending_source_hashes || [];
+    const pendingTarget = report.pending_target_hashes || [];
     const recovery = report.recovery_errors || [];
     const pausedBefore = new Set(report.originally_paused_hashes || []);
     summaryEl.innerHTML = `
@@ -579,6 +580,7 @@
       <span class="transfer-pill tone-danger">错误 ${s.error || 0}</span>
       ${report.interrupted ? '<span class="transfer-pill tone-warn">意外中断</span>' : ''}
       ${pending.length ? `<span class="transfer-pill tone-warn">源任务待核对 ${pending.length} 个</span>` : ''}
+      ${pendingTarget.length ? `<span class="transfer-pill tone-warn">目标任务待核对 ${pendingTarget.length} 个</span>` : ''}
       ${report.pending_tr_hashes?.length ? `<span class="transfer-pill tone-warn">TR 待恢复 ${report.pending_tr_hashes.length} 个</span>` : ''}
       ${recovery.map(message => `<span class="transfer-pill tone-danger">${_esc(message)}</span>`).join('')}
       ${report.cancelled ? '<span class="transfer-pill tone-warn">已中途取消</span>' : ''}
@@ -632,14 +634,18 @@
     const hashes = new Set(matches.map(item => item.hash));
     const failed = (report.failed_tr_hashes || []).filter(hash => hashes.has(hash) && !cleanedFailed.has(hash));
     const paused = (report.paused_source_hashes || []).filter(hash => hashes.has(hash) && !cleanedSource.has(hash));
+    const canCleanup = Boolean(report.report_id);
     const clean = document.querySelector('#transfer-cleanup-failed-btn');
     const source = document.querySelector('#transfer-cleanup-source-btn');
-    clean.classList.toggle('hidden', !failed.length);
+    clean.classList.toggle('hidden', !canCleanup || !failed.length);
+    clean.dataset.reportId = report.report_id || '';
     clean.dataset.targetId = report.target_id || 'transmission';
     clean.dataset.hashes = JSON.stringify(failed);
     clean.textContent = `移除 TR 失败任务 (${failed.length} 项，保留文件)`;
-    source.classList.toggle('hidden', !paused.length);
+    source.classList.toggle('hidden', !canCleanup || !paused.length);
+    source.dataset.reportId = report.report_id || '';
     source.dataset.sourceId = report.source_id || 'qb';
+    source.dataset.targetId = report.target_id || 'transmission';
     source.dataset.hashes = JSON.stringify(paused);
     source.textContent = `移除 qB 已停任务 (${paused.length} 项，保留文件)`;
     const retry = document.querySelector('#transfer-retry');
@@ -1088,6 +1094,8 @@
       try {
         const started = reportStart;
         const res = await api('transfer/cleanup-failed', {
+          report_id: btn.dataset.reportId || '',
+          source_id: btn.dataset.sourceId || 'qb',
           target_id: btn.dataset.targetId || 'transmission',
           hashes,
         });
@@ -1138,7 +1146,9 @@
       try {
         const started = reportStart;
         const res = await api('transfer/cleanup-source', {
+          report_id: btn.dataset.reportId || '',
           source_id: btn.dataset.sourceId || 'qb',
+          target_id: btn.dataset.targetId || 'transmission',
           hashes,
         });
         _toast(`已从 qBittorrent 移除 ${res.removed || 0} 个旧任务（硬盘文件已保留）`);

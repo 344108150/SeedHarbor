@@ -1,10 +1,21 @@
 """qBittorrent -> Transmission transfer API routes."""
+import hashlib
+import json
+import re
 import threading
+import uuid
 from fastapi import APIRouter, HTTPException
 
 from ..models import TransferCleanupFailedRequest, TransferCleanupSourceRequest, TransferExecuteRequest, TransferPreviewRequest, TransferResetLedgerRequest
 from .. import transfer as transfer_engine
 from .. import fast_transfer as fast_transfer_engine
+from ..downloaders import source_manifest
+
+
+def _route_scope(connection, request):
+    endpoints = source_manifest(connection)
+    route = [endpoints.get(request.source_id), endpoints.get(request.target_id)]
+    return hashlib.sha256(json.dumps(route).encode()).hexdigest()
 
 
 def create_router(*, current_state, idle_required, start_job, data_view, save, qb_factory, tr_factory):
@@ -78,6 +89,7 @@ def create_router(*, current_state, idle_required, start_job, data_view, save, q
             connection = state.connection.model_copy(deep=True)
             cancel_event = threading.Event()
             state.transfer_cancel = cancel_event
+            identity = {'report_id': uuid.uuid4().hex, 'route_scope': _route_scope(connection, req)}
 
             def save_ledger(updated):
                 with state.lock:
@@ -87,7 +99,7 @@ def create_router(*, current_state, idle_required, start_job, data_view, save, q
             def checkpoint(rep):
                 # Replaced by the final report on a clean exit. A crash leaves the last batch visible.
                 with state.lock:
-                    save('transfer-last-report.json', {**rep, 'interrupted': True}, durable=True)
+                    save('transfer-last-report.json', {**rep, **identity, 'interrupted': True}, durable=True)
 
             def work(progress):
                 partial_report = None
@@ -102,6 +114,7 @@ def create_router(*, current_state, idle_required, start_job, data_view, save, q
                     if persisted or not rep:
                         return
                     with state.lock:
+                        rep.update(identity)
                         save('transfer-last-report.json', rep, durable=True)
                         state.transfer_report = rep
                         persisted = True
@@ -115,6 +128,9 @@ def create_router(*, current_state, idle_required, start_job, data_view, save, q
                             'cancelled': bool(rep.get('cancelled')),
                             'interrupted': bool(rep.get('interrupted')),
                             'pending_source_hashes': rep.get('pending_source_hashes', []),
+                            'pending_target_hashes': rep.get('pending_target_hashes', []),
+                            'pending_tr_hashes': rep.get('pending_tr_hashes', []),
+                            'recovery_errors': rep.get('recovery_errors', []),
                             'summary': rep.get('summary') or {},
                             'counts_before': rep.get('counts_before'),
                             'counts_after': rep.get('counts_after'),
@@ -169,9 +185,14 @@ def create_router(*, current_state, idle_required, start_job, data_view, save, q
                             cancel_event=cancel_event,
                             on_report=_capture_report,
                         )
+                    with state.lock:
+                        state.job['finalizing'] = True
+                        if cancel_event.is_set():
+                            report['cancelled'] = True
                     _persist_report(report)
                     s = report['summary']
-                    recovery_pending = bool(report.get('recovery_errors') or report.get('pending_tr_hashes'))
+                    recovery_pending = bool(report.get('recovery_errors') or report.get('pending_tr_hashes')
+                                            or report.get('pending_target_hashes'))
                     has_fail = recovery_pending or (s.get('verify_failed', 0) + s.get('error', 0)) > 0
                     title = 'SeedHarbor 转种完成（有失败项）' if has_fail else 'SeedHarbor 转种迁移完成'
                     if report.get('cancelled'):
@@ -198,47 +219,57 @@ def create_router(*, current_state, idle_required, start_job, data_view, save, q
         state = current_state()
         with state.lock:
             ev = state.transfer_cancel
-            if not ev:
+            if not ev or (state.job and state.job.get('finalizing')):
                 raise HTTPException(409, '当前没有正在运行的转种任务')
             ev.set()
             if state.job:
                 state.job['cancelling'] = True
             return {'ok': True, 'message': '已请求中断，等待当前操作和服务恢复完成'}
 
-    @router.post('/api/transfer/cleanup-failed')
-    def transfer_cleanup_failed(req: TransferCleanupFailedRequest):
+    def cleanup_report_tasks(req, *, source):
         state = current_state()
+        field = 'paused_source_hashes' if source else 'failed_tr_hashes'
+        hashes = list(dict.fromkeys(ident.strip().lower() for ident in req.hashes))
         with state.lock:
             idle_required()
+            report = state.transfer_report or {}
+            if (not req.report_id or req.report_id != report.get('report_id')
+                    or req.source_id != report.get('source_id') or req.target_id != report.get('target_id')
+                    or report.get('route_scope') != _route_scope(state.connection, req)
+                    or not hashes or not set(hashes).issubset(report.get(field, ()))
+                    or any(not re.fullmatch(r'(?:[0-9a-f]{40}|[0-9a-f]{64})', ident) for ident in hashes)):
+                raise HTTPException(409, '转种报告、下载器或清单已变化，请重新核对')
             connection = state.connection.model_copy(deep=True)
-        result = transfer_engine.cleanup_failed_tr(
-            connection=connection,
-            target_id=req.target_id,
-            hashes=req.hashes,
-            tr_factory=tr_factory(),
-        )
-        return {'ok': True, **result}
+            state.transfer_cleanup_active = True
+        try:
+            try:
+                if source:
+                    removed = transfer_engine.cleanup_source_qb(connection=connection, report=report, hashes=hashes,
+                                                                  qb_factory=qb_factory(), tr_factory=tr_factory())
+                else:
+                    removed = transfer_engine.cleanup_failed_tr(connection=connection, report=report, hashes=hashes,
+                                                                  tr_factory=tr_factory())
+            except Exception:
+                raise HTTPException(409, '无法确认两端任务或移除结果，请核对下载器后再操作') from None
+            if not removed:
+                raise HTTPException(409, '任务状态已变化或未确认移除，请核对两端任务')
+            with state.lock:
+                completed = set(removed)
+                updated = {**report, field: [ident for ident in report[field] if ident not in completed]}
+                save('transfer-last-report.json', updated, durable=True)
+                state.transfer_report = updated
+            return {'ok': len(removed) == len(hashes), 'removed': len(removed), 'removed_hashes': removed}
+        finally:
+            with state.lock:
+                state.transfer_cleanup_active = False
+
+    @router.post('/api/transfer/cleanup-failed')
+    def transfer_cleanup_failed(req: TransferCleanupFailedRequest):
+        return cleanup_report_tasks(req, source=False)
 
     @router.post('/api/transfer/cleanup-source')
     def transfer_cleanup_source(req: TransferCleanupSourceRequest):
-        state = current_state()
-        with state.lock:
-            idle_required()
-            connection = state.connection.model_copy(deep=True)
-        result = transfer_engine.cleanup_source_qb(
-            connection=connection,
-            source_id=req.source_id,
-            hashes=req.hashes,
-            qb_factory=qb_factory(),
-        )
-        with state.lock:
-            if state.transfer_report and state.transfer_report.get('paused_source_hashes'):
-                drop = set(str(h).lower() for h in req.hashes)
-                state.transfer_report['paused_source_hashes'] = [
-                    h for h in state.transfer_report['paused_source_hashes'] if str(h).lower() not in drop
-                ]
-                save('transfer-last-report.json', state.transfer_report)
-        return {'ok': True, **result}
+        return cleanup_report_tasks(req, source=True)
 
     @router.post('/api/transfer/reset-ledger')
     def transfer_reset_ledger(req: TransferResetLedgerRequest):

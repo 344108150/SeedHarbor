@@ -22,6 +22,10 @@ def redact_message(message):
     return re.sub(r"\b[a-fA-F0-9]{24,}\b", "[标识已隐藏]", text)[:500]
 
 
+class BatchRejected(RuntimeError):
+    """The server explicitly rejected the request before executing it."""
+
+
 class QBClient(TorrentReader):
     def __init__(self, connection):
         self.connection = connection
@@ -260,6 +264,8 @@ class QBClient(TorrentReader):
             raise ValueError("无效的任务 hash")
         # Never let qBittorrent delete data: file deletion is independently checked.
         r = self.client.post("api/v2/torrents/delete", data={"hashes": "|".join(hashes), "deleteFiles": "false"})
+        if r.status_code == 413:
+            raise BatchRejected('移除请求过大')
         if r.status_code != 200:
             raise RuntimeError(f"移除任务失败：HTTP {r.status_code}")
 

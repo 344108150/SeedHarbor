@@ -76,6 +76,53 @@ def execute(lab, plan, **extra):
     return run(client, headers, 'execute', {'plan_id': plan['id'], 'confirmation': '确认清理', **extra})
 
 
+def test_cancel_between_downloaders_never_dispatches_second_removal(lab):
+    server, client, headers, rig = lab
+    prepare(lab)
+    plan = preview(lab, {'hashes': [C, D], 'delete_task_files': True})
+    assert set(plan['hashes']) == {C, D}
+    rig.release.clear()
+    post(client, headers, 'execute', {'plan_id': plan['id'], 'confirmation': '确认清理'})
+    try:
+        assert rig.entered.wait(4)
+        assert post(client, headers, 'job/cancel')['ok']
+    finally:
+        rig.release.set()
+    assert wait_job(client, headers)['status'] == 'cancelled'
+    assert len(rig.writes) == 1 and len(rig.writes[0][1]) == 1
+    report = server.state.report
+    assert report['removed_tasks'] == rig.writes[0][1]
+    assert [op['items'] for op in report['operations']] == [rig.writes[0][1]]
+    assert not report['deleted_files'] and not server.operations.pending(report)
+    assert (rig.root / 'retire/solo.mkv').is_file()
+
+
+def test_cancel_during_final_save_agrees_with_job_history_and_notification(lab, monkeypatch):
+    server, client, headers, _ = lab
+    prepare(lab)
+    plan = preview(lab, {'hashes': [C], 'delete_task_files': False})
+    save = server.save
+    notices, accepted = [], []
+
+    def intercept(name, value, **kwargs):
+        if name == 'last_report.json' and value.get('auto_sync') and not accepted:
+            try:
+                accepted.append(server.cancel_job()['ok'])
+            except server.HTTPException as exc:
+                assert exc.status_code == 409
+                accepted.append(False)
+        save(name, value, **kwargs)
+
+    monkeypatch.setattr(server, 'save', intercept)
+    monkeypatch.setattr(server.state.notifier, 'dispatch', lambda settings, kind, **kwargs: notices.append(kind))
+    post(client, headers, 'execute', {'plan_id': plan['id'], 'confirmation': '确认清理'})
+    job = wait_job(client, headers)
+    expected = 'cancelled' if accepted[0] else 'done'
+    assert job['status'] == server.state.report['status'] == expected
+    assert server.read('execution-' + plan['id'] + '.json', {})['status'] == expected
+    assert notices == ([] if accepted[0] else ['cleanup'])
+
+
 def test_first_use_to_protected_group_cleanup_verification_and_archived_totals(lab):
     server, client, headers, rig = lab
     bootstrap = get(client, headers, 'bootstrap')

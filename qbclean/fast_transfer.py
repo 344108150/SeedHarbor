@@ -22,6 +22,7 @@ import time
 import uuid
 from typing import Callable
 
+import httpx
 import paramiko
 
 from .models import Connection, TransferPathRule
@@ -34,6 +35,7 @@ from .transfer import (
     convert_path,
     handover_states,
     ledger_key,
+    remove_sources,
     resolve_endpoint_connection,
     source_ready,
     strip_client_prefix,
@@ -310,7 +312,7 @@ class _SSHRunner:
             '    h = item["hash"]\n'
             '    tp = os.path.join(tdir, h + ".torrent")\n'
             '    rp = os.path.join(rdir, h + ".resume")\n'
-            '    if os.path.exists(rp):\n'
+            '    if os.path.lexists(rp) or os.path.lexists(tp):\n'
             '        skipped.append(h)\n'
             '        continue\n'
             '    for path, b64 in ((tp, item["torrent_b64"]), (rp, item["resume_b64"])):\n'
@@ -342,13 +344,17 @@ class _SSHRunner:
         )
 
 
-def _is_tr_online(tr_factory, dst_conn: Connection) -> bool:
+def _is_tr_online(tr_factory, dst_conn: Connection) -> bool | None:
     tr = tr_factory(dst_conn)
     try:
         tr.login()
         return True
-    except Exception:
+    except ConnectionRefusedError:
         return False
+    except httpx.ConnectError as exc:
+        return False if 'connection refused' in str(exc).lower() else None
+    except Exception:
+        return None
     finally:
         tr.close()
 
@@ -651,13 +657,17 @@ def execute_fast_transfer(
     started_at = time.time()
     results = []
     failed_tr_hashes = []
+    target_added = {}
+    pending_targets = set()
+    qb_by_hash = {}
     paused_source_hashes = []
     cancelled = False
     summary = {'ok': 0, 'skip': 0, 'verify_failed': 0, 'error': 0, 'total': len(requested)}
     counts_before = None
     counts_after = None
     backup_path = ''
-    tr_stopped_by_us = False
+    stop_attempted = False
+    start_attempted = False
     tr_restarted = False
     start_cmd = str(tr_start_cmd or '').strip()
     tr_paused_existing: list[str] = []
@@ -698,7 +708,10 @@ def execute_fast_transfer(
             'counts_before': dict(counts_before) if counts_before is not None else None,
             'counts_after': dict(counts_after) if counts_after is not None else None,
             'failed_tr_hashes': list(failed_tr_hashes),
+            'target_added': dict(target_added),
+            'pending_target_hashes': sorted(pending_targets),
             'paused_source_hashes': list(paused_source_hashes),
+            'source_added': {ident: qb_by_hash[ident].get('added_on') for ident in paused_source_hashes},
             'pending_source_hashes': sorted(pending_source),
             'originally_paused_hashes': sorted(originally_paused & pending_source),
             'removing_hashes': list(removing),
@@ -706,7 +719,9 @@ def execute_fast_transfer(
             'recovery_errors': list(recovery_errors),
             'phase_seconds': {**durations, phase: round(time.monotonic() - phase_start, 3)},
             'process_peak_bytes': _process_peak_bytes(),
-            'items': list(results),
+            'items': [*results, *({'hash': ident, 'name': qb_by_hash[ident].get('name') or ident,
+                                   'status': 'pending', 'message': '极速写入或重启结果未确认，请核对 TR 任务'}
+                                  for ident in sorted(pending_targets))],
         }
 
     try:
@@ -728,7 +743,6 @@ def execute_fast_transfer(
             if r.get('hash_string') and int(r.get('status') or 0) != 0
         ]
         counts_before = {'source': len(qb_by_hash), 'target': len(tr_existing)}
-        counts_after = dict(counts_before)
         tr.close()
         tr = None
         check_cancel()
@@ -917,15 +931,18 @@ def execute_fast_transfer(
         if stop_cmd:
             progress(0, len(verified_hashes), '正在停止 Transmission 服务以安全写入 .resume...')
             check_cancel()
+            stop_attempted = True
             rc, out, err = ssh.run_cmd(stop_cmd, use_sudo=True, timeout=45)
             if rc != 0:
                 raise RuntimeError(f'停止 Transmission 命令失败（exit {rc}）：{(err or out).strip()[:200]}')
-            tr_stopped_by_us = True
 
         offline = False
         for _ in range(15):
             check_cancel()
-            if not _is_tr_online(tr_factory, dst_conn):
+            online = _is_tr_online(tr_factory, dst_conn)
+            if online is None:
+                raise RuntimeError('无法确认 Transmission 已停止，未写入配置')
+            if not online:
                 offline = True
                 break
             time.sleep(1.0)
@@ -951,13 +968,24 @@ def execute_fast_transfer(
                 else f'正在极速写入 .resume ({done_n}/{len(verified_hashes)})...',
             )
             check_cancel()
+            chunk_hashes = {item['hash'] for item in chunk}
+            pending_targets.update(chunk_hashes)
             inject_res = ssh.inject_resume_bundle(
                 clean_cfg, chunk, use_sudo=True, create_backup=(idx == 0)
             ) if idx > 0 else ssh.inject_resume_bundle(clean_cfg, chunk, use_sudo=True)
             del chunk
             if idx == 0:
                 backup_path = str(inject_res.get('backup') or '')
-            written_set.update(inject_res.get('written') or ())
+            written = set(inject_res.get('written') or ())
+            skipped = set(inject_res.get('skipped') or ())
+            if written & skipped or written | skipped != chunk_hashes:
+                raise RuntimeError('极速写入回执不完整，请核对目标任务')
+            written_set.update(written)
+            pending_targets.difference_update(skipped)
+            for ident in sorted(skipped):
+                summary['skip'] += 1
+                results.append({'hash': ident, 'name': verified_map[ident]['name'], 'status': 'skip',
+                                'message': '已有目标配置，本次未写入，已保留两端任务'})
             if idx == 0:
                 save_progress()
 
@@ -967,10 +995,10 @@ def execute_fast_transfer(
         if start_cmd:
             progress(0, len(verified_hashes), '写入完成！正在重新启动 Transmission 并核对加载结果...')
             check_cancel()
+            start_attempted = True
             rc, out, err = ssh.run_cmd(start_cmd, use_sudo=True, timeout=45)
             if rc != 0:
                 raise RuntimeError(f'启动 Transmission 命令失败（exit {rc}）：{(err or out).strip()[:200]}（原 resume 已备份至 {backup_path}）')
-            tr_restarted = True
 
         for _ in range(90):
             check_cancel()
@@ -995,7 +1023,7 @@ def execute_fast_transfer(
                     tr_check.start_torrents(tr_paused_existing[i:i + 200])
                 tr_resumed_existing = True
             tr_after_rows = tr_check.torrent_rows(HANDOVER_FIELDS)
-            tr_after_map = handover_states(tr_check, verified_hashes, initial=tr_after_rows, cancel_event=cancel_event,
+            tr_after_map = handover_states(tr_check, written_set, initial=tr_after_rows, cancel_event=cancel_event,
                                            poll_interval=0.4, paused=switch_mode == 'verify_only', allow_tracker_errors=True)
         finally:
             tr_check.close()
@@ -1003,16 +1031,20 @@ def execute_fast_transfer(
         check_cancel()
         confirmed_hashes = []
         for raw_h, ctx in verified_map.items():
+            if raw_h not in written_set:
+                continue
+            pending_targets.discard(raw_h)
             row = tr_after_map.get(raw_h)
             pct = float((row or {}).get('percent_done') or 0.0)
             # Transmission error codes: 0=OK, 1=TRACKER_WARNING, 2=TRACKER_ERROR, 3=LOCAL_ERROR.
             # Transient tracker warnings/errors right after restart do not mean local files failed.
-            if raw_h in written_set and target_ready(row, paused=switch_mode == 'verify_only', allow_tracker_errors=True):
+            if target_ready(row, paused=switch_mode == 'verify_only', allow_tracker_errors=True):
                 confirmed_hashes.append(raw_h)
             else:
                 summary['verify_failed'] += 1
                 if row:
                     failed_tr_hashes.append(raw_h)
+                    target_added[raw_h] = row.get('added_date')
                 err_s = str((row or {}).get('error_string') or '').strip()
                 results.append({
                     'hash': raw_h, 'name': ctx['name'], 'status': 'verify_failed',
@@ -1047,58 +1079,52 @@ def execute_fast_transfer(
             save_ledger(ledger)
             save_progress()
 
-        if switch_mode == 'delete_source':
+        if switch_mode == 'delete_source' and confirmed_hashes:
+            tr = tr_factory(dst_conn)
+            tr.login()
             for i in range(0, len(confirmed_hashes), 200):
                 check_cancel()
                 removing = confirmed_hashes[i:i + 200]
                 progress(i, len(confirmed_hashes), f'正在移除 qB 旧任务（保留文件） {i}/{len(confirmed_hashes)}')
                 save_progress()
                 check_cancel()
-                try:
-                    qb.delete_tasks(removing)
-                except Exception:
-                    # A timeout can occur after qB already applied part of this batch.
-                    remaining = {str(t['hash']).lower() for t in qb.infos()}
-                    removed = [h for h in removing if h not in remaining]
-                    removing = [h for h in removing if h in remaining]
-                    if removed:
-                        record_success(removed)
-                    raise
-                completed, removing = removing, []
-                record_success(completed)
+                completed, failure = remove_sources(qb, tr, removing, qb_by_hash, allow_tracker_errors=True,
+                                                    cancel_event=cancel_event, poll_interval=0.1)
+                removing = [ident for ident in removing if ident not in completed]
+                if completed:
+                    record_success(completed)
+                check_cancel()
+                for ident in removing:
+                    summary['error'] += 1
+                    results.append({'hash': ident, 'name': verified_map[ident]['name'], 'status': 'error',
+                                    'message': '未确认 TR 接管或 qB 移除结果，请核对两端任务'})
+                if failure:
+                    raise failure
+                removing = []
         elif confirmed_hashes:
             record_success(confirmed_hashes)
 
-        check_cancel()
         try:
             counts_after = {'source': len(qb.infos()), 'target': len(tr_after_rows)}
         except Exception:
             pass
+        check_cancel()
     except _TransferCancelled:
         cancelled = True
         removing = []
         progress(0, 0, '已停止派发，正在核对服务恢复状态…')
     finally:
-        if tr_stopped_by_us and not tr_restarted and start_cmd:
-            restarted = False
-            if ssh is not None:
-                try:
-                    rc, _, _ = ssh.run_cmd(start_cmd, use_sudo=True, timeout=45)
-                    restarted = (rc == 0)
-                except Exception:
-                    pass
-            if not restarted:
-                try:
-                    fresh_ssh = ssh_factory(connection)
-                    try:
-                        rc, _, _ = fresh_ssh.run_cmd(start_cmd, use_sudo=True, timeout=45)
-                        restarted = rc == 0
-                    finally:
-                        fresh_ssh.close()
-                except Exception:
-                    pass
-            if not restarted:
-                recovery_errors.append('Transmission 启动失败，请检查服务状态')
+        if stop_attempted and not tr_restarted:
+            try:
+                online = _is_tr_online(tr_factory, dst_conn)
+                if online is False and start_cmd and not start_attempted:
+                    ssh.run_cmd(start_cmd, use_sudo=True, timeout=45)
+                    online = _is_tr_online(tr_factory, dst_conn)
+                tr_restarted = online is True
+            except Exception:
+                tr_restarted = False
+            if not tr_restarted:
+                recovery_errors.append('未确认 Transmission 恢复在线，请检查服务状态')
         if tr_paused_existing and not tr_resumed_existing:
             try:
                 for _ in range(20):
@@ -1116,13 +1142,13 @@ def execute_fast_transfer(
                     tr_recover.close()
             except Exception:
                 recovery_errors.append('Transmission 原做种任务恢复未确认')
-        if tr_stopped_by_us and not tr_restarted and not start_cmd:
+        if cancelled and counts_before and (tr_restarted or not stop_attempted):
             try:
-                tr_restarted = _is_tr_online(tr_factory, dst_conn)
+                if tr is None:
+                    tr = tr_factory(dst_conn)
+                counts_after = {'source': len(qb.infos()), 'target': len(tr.torrent_rows(['hashString']))}
             except Exception:
-                tr_restarted = False
-            if not tr_restarted:
-                recovery_errors.append('未配置启动命令，请确认 Transmission 已手动启动')
+                counts_after = None
         if ssh is not None:
             try:
                 ssh.close()
