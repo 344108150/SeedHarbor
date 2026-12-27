@@ -9,7 +9,7 @@ Safety invariants (all 5 enforced unconditionally):
 4. Anti-red-torrent handover: pauses qB first and waits stop_grace_sec (5s) for clean
    event=stopped announces before starting TR.
 5. Post-restart RPC verification gate: ONLY deletes qB source tasks (deleteFiles=false)
-   after TR restarts and RPC confirms percentDone == 100% and error == 0.
+   after TR restarts and RPC confirms complete, active seeding without local errors.
 """
 from __future__ import annotations
 
@@ -27,14 +27,17 @@ import paramiko
 from .models import Connection, TransferPathRule
 from .torrent_reader import bounded_reads
 from .transfer import (
-    QB_BUSY_STATES,
+    HANDOVER_FIELDS,
     STOP_GRACE_SEC,
     _bdecode_at,
     _compute_labels,
     convert_path,
+    handover_states,
     ledger_key,
     resolve_endpoint_connection,
+    source_ready,
     strip_client_prefix,
+    target_ready,
 )
 
 
@@ -643,7 +646,7 @@ def execute_fast_transfer(
         raise ValueError('请至少选择一个要迁移的任务')
 
     qb = qb_factory(src_conn)
-    tr = tr_factory(dst_conn)
+    tr = None
     ssh = None
     started_at = time.time()
     results = []
@@ -708,6 +711,8 @@ def execute_fast_transfer(
 
     try:
         progress(0, len(requested), '极速模式：正在连接 qB、TR 与 NAS SSH...')
+        check_cancel()
+        tr = tr_factory(dst_conn)
         qb.login()
         qb_by_hash = {str(t.get('hash', '')).lower(): t for t in qb.infos() if t.get('hash')}
         tr.login()
@@ -725,6 +730,8 @@ def execute_fast_transfer(
         counts_before = {'source': len(qb_by_hash), 'target': len(tr_existing)}
         counts_after = dict(counts_before)
         tr.close()
+        tr = None
+        check_cancel()
 
         # 1. Pre-filter candidates
         candidates = []
@@ -744,8 +751,7 @@ def execute_fast_transfer(
                 results.append({'hash': raw_h, 'name': name, 'status': 'skip', 'message': '迁移账本已记录成功，已跳过'})
                 continue
             prog_val = float(task.get('progress') or 0.0)
-            state_name = str(task.get('state', '') or '')
-            if prog_val < 0.9999 or state_name in QB_BUSY_STATES:
+            if not source_ready(task):
                 summary['skip'] += 1
                 results.append({'hash': raw_h, 'name': name, 'status': 'skip', 'message': f'源任务未完成或忙碌（{prog_val * 100:.1f}%）'})
                 continue
@@ -955,16 +961,19 @@ def execute_fast_transfer(
             if idx == 0:
                 save_progress()
 
+        check_cancel()
         begin_phase('restart')
         # 7. Start Transmission & wait for RPC online
         if start_cmd:
             progress(0, len(verified_hashes), '写入完成！正在重新启动 Transmission 并核对加载结果...')
+            check_cancel()
             rc, out, err = ssh.run_cmd(start_cmd, use_sudo=True, timeout=45)
             if rc != 0:
                 raise RuntimeError(f'启动 Transmission 命令失败（exit {rc}）：{(err or out).strip()[:200]}（原 resume 已备份至 {backup_path}）')
             tr_restarted = True
 
         for _ in range(90):
+            check_cancel()
             if _is_tr_online(tr_factory, dst_conn):
                 tr_restarted = True
                 break
@@ -985,20 +994,20 @@ def execute_fast_transfer(
                 for i in range(0, len(tr_paused_existing), 200):
                     tr_check.start_torrents(tr_paused_existing[i:i + 200])
                 tr_resumed_existing = True
-            tr_after_rows = tr_check.torrent_rows(['hashString', 'percentDone', 'error', 'errorString', 'status'])
+            tr_after_rows = tr_check.torrent_rows(HANDOVER_FIELDS)
+            tr_after_map = handover_states(tr_check, verified_hashes, initial=tr_after_rows, cancel_event=cancel_event,
+                                           poll_interval=0.4, paused=switch_mode == 'verify_only', allow_tracker_errors=True)
         finally:
             tr_check.close()
 
         check_cancel()
-        tr_after_map = {str(r.get('hash_string', '')).lower(): r for r in tr_after_rows if r.get('hash_string')}
         confirmed_hashes = []
         for raw_h, ctx in verified_map.items():
             row = tr_after_map.get(raw_h)
             pct = float((row or {}).get('percent_done') or 0.0)
-            err_code = int((row or {}).get('error') or 0)
             # Transmission error codes: 0=OK, 1=TRACKER_WARNING, 2=TRACKER_ERROR, 3=LOCAL_ERROR.
             # Transient tracker warnings/errors right after restart do not mean local files failed.
-            if raw_h in written_set and row and pct >= 0.9999 and err_code != 3:
+            if raw_h in written_set and target_ready(row, paused=switch_mode == 'verify_only', allow_tracker_errors=True):
                 confirmed_hashes.append(raw_h)
             else:
                 summary['verify_failed'] += 1
@@ -1008,8 +1017,8 @@ def execute_fast_transfer(
                 results.append({
                     'hash': raw_h, 'name': ctx['name'], 'status': 'verify_failed',
                     'source_path': ctx['source_path'], 'target_path': ctx['target_path'],
-                    'percent_done': round(pct, 4),
-                    'message': f'TR 重启后未达到 100%（{pct * 100:.1f}% {err_s}），已保留 qB 原任务未删',
+                    'percent_done': pct,
+                    'message': f'TR 重启后未确认完整性或预期状态（{pct * 100:.6g}% {err_s}），已保留 qB 原任务未删',
                 })
 
         begin_phase('handover')
@@ -1060,6 +1069,7 @@ def execute_fast_transfer(
         elif confirmed_hashes:
             record_success(confirmed_hashes)
 
+        check_cancel()
         try:
             counts_after = {'source': len(qb.infos()), 'target': len(tr_after_rows)}
         except Exception:
@@ -1122,10 +1132,11 @@ def execute_fast_transfer(
             qb.close()
         except Exception:
             pass
-        try:
-            tr.close()
-        except Exception:
-            pass
+        if tr is not None:
+            try:
+                tr.close()
+            except Exception:
+                pass
         if on_report is not None:
             try:
                 on_report(_build_report())

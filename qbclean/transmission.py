@@ -421,7 +421,7 @@ class TransmissionClient(TorrentReader):
         if not hashes:
             return {}
         rows = self.torrent_rows(
-            ['hashString', 'status', 'percentDone', 'recheckProgress', 'error', 'errorString', 'name', 'downloadDir'],
+            ['hashString', 'status', 'percentDone', 'leftUntilDone', 'recheckProgress', 'error', 'errorString', 'name', 'downloadDir'],
             hashes,
         )
         return {str(row.get('hash_string', '')).lower(): row for row in rows if row.get('hash_string')}

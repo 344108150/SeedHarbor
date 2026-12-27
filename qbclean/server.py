@@ -260,7 +260,7 @@ class State:
 
 
 state = State()
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 
 _client_hub = None
 
@@ -1440,6 +1440,13 @@ def execute_plan(plan, progress, confirm_protected=False, confirm_unmeasured=Fal
     if hashlib.sha256(json.dumps(state.policy.model_dump(), sort_keys=True).encode()).hexdigest() != plan["policy_digest"]:
         raise ValueError("规则已变化，请重新生成预览")
     qb = downloader_client()
+    try:
+        _execute_reviewed_plan(plan, progress, qb)
+    finally:
+        qb.close()
+
+
+def _execute_reviewed_plan(plan, progress, qb):
     report = {"started": time.time(), "plan_id": plan["id"], "removed_tasks": [], "deleted_files": [],
               "removed_directories": [], "kept_directories": [], "skipped": [], "status": "running",
               'scope': cleanup_scope(), 'operations': []}
@@ -1450,6 +1457,18 @@ def execute_plan(plan, progress, confirm_protected=False, confirm_unmeasured=Fal
                      'hard_excludes': plan.get('hard_excludes', [])}
     def checkpoint():
         checkpoint_report(report)
+
+    def begin_write(kind, items, done, total, message):
+        previous_count = len(report['operations'])
+        try:
+            operation = operations.begin(report, kind, items, checkpoint)
+            progress(done, total, message)
+        except Exception:
+            del report['operations'][previous_count:]
+            report['pending_metadata'] = []
+            raise
+        return operation
+
     save("plan-" + plan["id"] + ".json", plan)
     checkpoint()
     try:
@@ -1498,8 +1517,7 @@ def execute_plan(plan, progress, confirm_protected=False, confirm_unmeasured=Fal
         if task_fingerprint(qb.infos()) != plan["task_fingerprint"]:
             raise ValueError("核对期间任务发生变化，已停止")
         if plan["hashes"]:
-            progress(0, 0, "移除已审核任务，保留全部文件")
-            task_op = operations.begin(report, 'tasks', plan['hashes'], checkpoint)
+            task_op = begin_write('tasks', plan['hashes'], 0, 0, '移除已审核任务，保留全部文件')
             qb.delete_tasks(plan["hashes"])
         selected = set(plan["hashes"])
         remaining = [t for t in fresh["torrents"] if t["hash"] not in selected]
@@ -1514,6 +1532,7 @@ def execute_plan(plan, progress, confirm_protected=False, confirm_unmeasured=Fal
             time.sleep(0.25)
         if task_fingerprint(current) != expected:
             raise ValueError("移除后的任务状态与预期不符，已停止文件删除")
+        progress(0, len(files), '已核对下载器任务状态')
         if files:
             with nas_client(state.connection) as nas:
                 # Keep links to one inode in the same remote call, so own unlink changes
@@ -1541,7 +1560,7 @@ def execute_plan(plan, progress, confirm_protected=False, confirm_unmeasured=Fal
                     affected = {(f['dev'], f['ino']) for f in batch}
                     peers = [p for key in affected for p in disk_by_inode.get(key, ()) if p not in deleted_set]
                     report['pending_metadata'] = sorted(set(peers) | {f['path'] for f in batch})
-                    op = operations.begin(report, 'files', [f['path'] for f in batch], checkpoint)
+                    op = begin_write('files', [f['path'] for f in batch], done, len(files), '删除审核过且未发生变化的文件')
                     results = nas.run({"op": "delete", "files": batch, "roots": plan["roots"], "excludes": scan_excludes(fresh, state.policy),
                                        'retained_paths': replan['reference_paths'], **scope_options})
                     returned = [r['path'] for r in results['results']]
@@ -1567,8 +1586,8 @@ def execute_plan(plan, progress, confirm_protected=False, confirm_unmeasured=Fal
                 if plan.get('directories'):
                     if task_fingerprint(qb.infos()) != expected:
                         raise ValueError('检测到任务变化，已停止空目录清理')
-                    progress(0, len(plan['directories']), '清理已审核且因本次删除变空的目录')
-                    op = operations.begin(report, 'directories', [d['path'] for d in plan['directories']], checkpoint)
+                    op = begin_write('directories', [d['path'] for d in plan['directories']],
+                                     0, len(plan['directories']), '清理已审核且因本次删除变空的目录')
                     results = nas.run({'op': 'rmdir', 'directories': plan['directories'], 'roots': plan['roots'], 'excludes': scan_excludes(fresh, state.policy), **scope_options})
                     returned = [r['path'] for r in results['results']]
                     recovery = [r for r in results['results'] if r.get('recovery_path')]
@@ -1590,56 +1609,69 @@ def execute_plan(plan, progress, confirm_protected=False, confirm_unmeasured=Fal
                     if op['pending']:
                         raise RuntimeError('NAS 空目录回执不完整，需核对本批结果')
                     checkpoint()
+        progress(0, 0, '正在核实已删任务、路径与磁盘可用空间，不重新扫描目录')
         report["status"] = "done"
-    except JobCancelled as exc:
-        report['removed_tasks'] = sorted(set(report['removed_tasks']) | getattr(qb, 'confirmed_removed', set()))
-        for op in operations.pending(report):
-            if op['kind'] == 'tasks':
-                for ident in set(op['pending']) & set(report['removed_tasks']):
-                    operations.confirm(report, op, ident)
-        report["status"] = "cancelled"
-        report["error"] = str(exc)
-        if operations.pending(report) or report.get('pending_metadata'):
-            progress(0, 0, '任务已中断，正在只读核对当前批次结果；不会继续删除')
-            reconcile_report(report)
-        raise
     except Exception as exc:
+        cancelled = isinstance(exc, JobCancelled)
         report['removed_tasks'] = sorted(set(report['removed_tasks']) | getattr(qb, 'confirmed_removed', set()))
         for op in operations.pending(report):
             if op['kind'] == 'tasks':
                 for ident in set(op['pending']) & set(report['removed_tasks']):
                     operations.confirm(report, op, ident)
-        report["status"] = "error"
-        report["error"] = str(exc) if isinstance(exc, (ValueError, RuntimeError)) else type(exc).__name__
+        report['status'] = 'cancelled' if cancelled else 'error'
+        report['error'] = str(exc) if isinstance(exc, (JobCancelled, ValueError, RuntimeError)) else type(exc).__name__
         if operations.pending(report) or report.get('pending_metadata'):
-            progress(0, 0, '操作回执未完整收到，正在只读核对本批任务和路径；不会重复删除')
+            with suppress(JobCancelled):
+                reason = '任务已中断' if cancelled else '操作回执未完整收到'
+                progress(0, 0, reason + '，正在只读核对本批任务和路径；不会重复删除')
             reconcile_report(report)
         raise
     finally:
-        progress(0, 0, '正在核实已删任务、路径与磁盘可用空间，不重新扫描目录')
-        verify_report(report, qb.infos)
-        report["finished"] = time.time()
-        checkpoint()
-        store_cleanup(report)
-        qb.close()
+        try:
+            verify_report(report, qb.infos)
+        finally:
+            report["finished"] = time.time()
+            checkpoint()
+            store_cleanup(report)
+
+
+def _notify_cleanup(plan, report):
+    deleted = report['deleted_files']
+    estimate = execution_history.confirmed_reclaim({row['path']: row for row in plan['files']}, deleted)
+    change = cleanup_results.space_summary(report)['net_change']
+    parts = [f"移除任务 {len(report['removed_tasks'])} 个", f'删除文件 {len(deleted)} 个']
+    if deleted:
+        parts.append('预计释放未知' if estimate is None else f'预计释放 {estimate / 1024**3:.2f} GiB')
+    if change is not None:
+        parts.append(f'实测可用空间变化 {change / 1024**3:+.2f} GiB')
+    warnings = []
+    if report.get('skipped') or report.get('kept_directories'):
+        warnings.append('部分项目已保留')
+    if report.get('verification', {}).get('status') in ('changed', 'unavailable'):
+        warnings.append('请核对清理结果')
+    if report.get('auto_sync', {}).get('status') != 'done':
+        warnings.append('自动同步未完成')
+    title = 'SeedHarbor 清理完成（有告警）' if warnings else 'SeedHarbor 清理完成'
+    state.notifier.dispatch(state.notifications, 'cleanup', title=title,
+                            body=' · '.join(parts + warnings), is_error=bool(warnings))
 
 
 def execute_and_sync(plan, progress, confirm_protected=False, confirm_unmeasured=False, auto_sync_disk=False):
     """Finish the reviewed cleanup, then refresh downloader metadata in the same job."""
+    completed = False
     try:
         execute_plan(plan, progress, confirm_protected, confirm_unmeasured)
+        completed = True
+    except JobCancelled:
+        if state.snapshot:
+            store_snapshot({**state.snapshot, 'needs_refresh': True,
+                            'refresh_reason': '清理已中途中断（已完成部分已保留），请同步下载器变化后继续操作。'})
+        raise
     finally:
         report = state.report
-        if report and report.get('plan_id') == plan['id']:
-            if report.get('status') == 'cancelled':
-                if state.snapshot:
-                    store_snapshot({**state.snapshot, 'needs_refresh': True,
-                                    'refresh_reason': '清理已中途中断（已完成部分已保留），请同步下载器变化后继续操作。'})
-                save('last_report.json', report)
-                save('execution-' + plan['id'] + '.json', report)
-                return
-            progress(0, 0, '清理已结束，正在自动同步下载器与 NAS 变化')
+        if report and report.get('plan_id') == plan['id'] and (completed or report.get('status') == 'error'):
             try:
+                progress(0, 0, '清理已结束，正在自动同步下载器与 NAS 变化')
                 sync_qb(lambda done, total, message: progress(done, total, '自动同步 · ' + message))
                 disk_synced = False
                 if (
@@ -1652,11 +1684,9 @@ def execute_and_sync(plan, progress, confirm_protected=False, confirm_unmeasured
                     and state.snapshot.get('files_complete')
                     and root_paths(state.snapshot, state.policy)
                 ):
-                    try:
-                        sync_disk(lambda done, total, message: progress(done, total, '自动核对 NAS · ' + message), force=False)
-                        disk_synced = True
-                    except Exception:
-                        pass
+                    sync_disk(lambda done, total, message: progress(done, total, '自动核对 NAS · ' + message), force=False)
+                    disk_synced = True
+                progress(0, 0, '正在保存自动同步结果')
                 pending = bool(state.snapshot.get('needs_refresh'))
                 report['auto_sync'] = {'status': 'pending' if pending else 'done', 'finished': time.time(),
                                        'message': state.snapshot.get('refresh_reason', '') if pending else (
@@ -1665,23 +1695,15 @@ def execute_and_sync(plan, progress, confirm_protected=False, confirm_unmeasured
             except Exception as exc:
                 # An offline downloader must not turn a successful deletion into a failed deletion.
                 message = str(exc) if isinstance(exc, (ValueError, RuntimeError)) else type(exc).__name__
-                report['auto_sync'] = {'status': 'error', 'finished': time.time(), 'message': message}
+                report['auto_sync'] = {'status': 'cancelled' if isinstance(exc, JobCancelled) else 'error',
+                                       'finished': time.time(), 'message': message}
                 if state.snapshot:
                     store_snapshot({**state.snapshot, 'needs_refresh': True,
                                     'refresh_reason': '清理结果已保存，但自动同步未完成。请检查下载器连接后重试同步。'})
             save('last_report.json', report)
             save('execution-' + plan['id'] + '.json', report)
-            removed_tasks = len(report.get('removed_tasks') or ())
-            deleted_files = len(report.get('deleted_files') or ())
-            freed_bytes = int(report.get('freed_bytes') or 0)
-            freed_gib = freed_bytes / (1024 ** 3)
-            errors = report.get('errors') or []
-            has_err = bool(errors)
-            title = 'SeedHarbor 清理完成（有告警）' if has_err else 'SeedHarbor 清理完成'
-            body = f'释放 {freed_gib:.2f} GiB · 移除任务 {removed_tasks} 个 · 删除文件 {deleted_files} 个'
-            if has_err:
-                body += f' · 异常 {len(errors)} 项'
-            state.notifier.dispatch(state.notifications, 'cleanup', title=title, body=body, is_error=has_err)
+            if completed and report['status'] == 'done' and report['auto_sync']['status'] != 'cancelled':
+                _notify_cleanup(plan, report)
 
 
 @app.post("/api/execute")

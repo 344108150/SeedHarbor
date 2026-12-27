@@ -163,7 +163,7 @@ def test_fast_transfer_enforces_stat_and_post_restart_rpc_gates():
         res = orig_run_cmd(cmd, use_sudo=use_sudo, timeout=timeout)
         if 'start' in cmd:
             tr_state.rows = [
-                {'hash_string': h_ok, 'percent_done': 1.0, 'error': 0, 'error_string': '', 'status': 6},
+                {'hash_string': h_ok, 'percent_done': 1.0, 'left_until_done': 0, 'error': 0, 'error_string': '', 'status': 6},
                 {'hash_string': h_bad_tr_load, 'percent_done': 0.0, 'error': 0, 'error_string': '', 'status': 0},
             ]
         return res
@@ -210,6 +210,60 @@ def test_fast_transfer_enforces_stat_and_post_restart_rpc_gates():
     assert h_bad_tr_load not in qb_holder['qb'].deleted
 
 
+@pytest.mark.parametrize('mode, status, pct, remaining, error, success', [
+    ('delete_source', 6, 0.99995, 0, 0, False), ('delete_source', 6, 1, 1, 0, False),
+    ('delete_source', 0, 1, 0, 0, False), ('delete_source', 2, 1, 0, 0, False),
+    ('delete_source', 6, 1, 0, 3, False), ('delete_source', 6, 1, 0, 1, True),
+    ('verify_only', 0, 1, 0, 0, True), ('pause_source', 6, 1, 0, 0, True),
+])
+def test_fast_handover_gate(mode, status, pct, remaining, error, success, monkeypatch):
+    ident = 'a' * 40
+    conn = Connection(qb_url='http://qb.invalid', transmission_url='http://tr.invalid', ssh_host='mock.invalid')
+    task = dict(hash=ident, name='Demo', progress=1, state='uploading', save_path='/demo')
+    source = _FakeQB(conn, [task], {ident: _single_file_torrent('Demo', 500)})
+    state = _FakeTRState()
+    remote = _FakeSSH(state, {ident: dict(ok=True, mtimes=[123])})
+    original = remote.run_cmd
+
+    def restart(cmd, **kwargs):
+        result = original(cmd, **kwargs)
+        if 'start' in cmd:
+            state.rows = [dict(hash_string=ident, percent_done=pct, status=status, error=error, left_until_done=remaining)]
+        return result
+
+    remote.run_cmd = restart
+    monkeypatch.setattr(fast_transfer.time, 'sleep', lambda seconds: None)
+    report = fast_transfer.execute_fast_transfer(
+        connection=conn, source_id='qb', target_id='transmission', hashes=[ident], path_rules=[],
+        tr_config_dir='/stub', tr_stop_cmd='tr stop', tr_start_cmd='tr start', switch_mode=mode,
+        sync_tags=False, sync_category_as_label=False, extra_label='', skip_transferred=False,
+        qb_factory=lambda conn: source, tr_factory=lambda conn: _FakeTR(state), ssh_factory=lambda conn: remote,
+        ledger={}, save_ledger=lambda ledger: None, progress=lambda *args: None, stop_grace_sec=0)
+    assert report['summary']['ok'] == int(success)
+    assert source.deleted == ([ident] if success and mode == 'delete_source' else [])
+    assert bool(source.paused) == (mode != 'verify_only')
+
+
+def test_fast_transfer_closes_source_if_target_init_fails():
+    conn = Connection(qb_url='http://qb.invalid', transmission_url='http://tr.invalid')
+    source = _FakeQB(conn, [], {})
+    closed, reports = [], []
+    source.close = lambda: closed.append(True)
+
+    def offline(connection):
+        raise RuntimeError('offline')
+
+    with pytest.raises(RuntimeError, match='offline'):
+        fast_transfer.execute_fast_transfer(
+            connection=conn, source_id='qb', target_id='transmission', hashes=['a' * 40], path_rules=[],
+            tr_config_dir='/stub', tr_stop_cmd='', tr_start_cmd='', switch_mode='delete_source',
+            sync_tags=False, sync_category_as_label=False, extra_label='', skip_transferred=False,
+            qb_factory=lambda connection: source, tr_factory=offline, ledger={}, save_ledger=lambda ledger: None,
+            progress=lambda *args: None, on_report=reports.append)
+    assert closed == [True] and len(reports) == 1
+    assert not source.paused and not source.deleted
+
+
 def test_fast_transfer_auto_restarts_tr_if_inject_fails():
     h_ok = '4' * 40
     tasks = [{'hash': h_ok, 'name': 'OK.mkv', 'size': 500, 'progress': 1.0, 'state': 'uploading', 'save_path': '/dl', 'tags': '', 'category': ''}]
@@ -241,9 +295,9 @@ def test_fast_transfer_auto_restarts_tr_if_inject_fails():
 
 @pytest.mark.parametrize('fault', [
     'cancel_stat', 'cancel_write', 'cancel_delete', 'cancel_offline', 'cancel_manual_restart',
-    'partial', 'disk_full', 'success',
+    'cancel_last_write', 'cancel_last_delete', 'partial', 'disk_full', 'success',
 ])
-def test_fast_transfer_checkpoints_and_cancellation(fault):
+def test_fast_transfer_checkpoints_and_cancellation(fault, monkeypatch):
     hashes = [f'{i:040x}' for i in range(301)]
     tasks = [dict(hash=h, name=h, progress=1, state='uploading', save_path='/dl') for h in hashes]
     tasks[-1]['state'] = 'pausedUP'
@@ -252,13 +306,15 @@ def test_fast_transfer_checkpoints_and_cancellation(fault):
     tr = _FakeTRState()
     cancel = Event()
     reports, checkpoints, saved, sizes = [], [], [], []
+    if fault == 'cancel_last_write':
+        monkeypatch.setattr(fast_transfer.time, 'sleep', lambda seconds: pytest.fail('wait after cancellation'))
 
     class Client(_FakeQB):
         def delete_tasks(self, batch):
             if self.deleted and fault == 'partial':
                 raise RuntimeError('second batch failed')
             super().delete_tasks(batch)
-            if fault == 'cancel_delete':
+            if fault == 'cancel_delete' or (fault == 'cancel_last_delete' and len(self.deleted) == len(hashes)):
                 cancel.set()
 
     class Remote(_FakeSSH):
@@ -271,14 +327,14 @@ def test_fast_transfer_checkpoints_and_cancellation(fault):
             sizes.append(len(bundle))
             if fault == 'cancel_manual_restart':
                 tr.online = True
-            if fault in ('cancel_write', 'cancel_offline', 'cancel_manual_restart'):
+            if fault in ('cancel_write', 'cancel_offline', 'cancel_manual_restart') or (fault == 'cancel_last_write' and len(sizes) == 2):
                 cancel.set()
             return super().inject_resume_bundle(config, bundle, **kwargs)
 
         def run_cmd(self, cmd, **kwargs):
             result = super().run_cmd(cmd, **kwargs)
             if 'start' in cmd:
-                tr.rows = [dict(hash_string=item['hash'], percent_done=1, error=0) for item in self.injected]
+                tr.rows = [dict(hash_string=item['hash'], percent_done=1, left_until_done=0, status=6, error=0) for item in self.injected]
             return result
 
     qb = Client(conn, tasks, {h: _single_file_torrent(h, 500) for h in hashes})
@@ -288,7 +344,7 @@ def test_fast_transfer_checkpoints_and_cancellation(fault):
         return fast_transfer.execute_fast_transfer(
             connection=conn, source_id='qb', target_id='transmission', hashes=hashes,
             path_rules=[], tr_config_dir='/stub', tr_stop_cmd='tr stop',
-            tr_start_cmd='' if fault in ('cancel_offline', 'cancel_manual_restart') else 'tr start',
+            tr_start_cmd='' if fault in ('cancel_offline', 'cancel_manual_restart', 'cancel_last_write') else 'tr start',
             switch_mode='delete_source', sync_tags=True, sync_category_as_label=True, extra_label='',
             skip_transferred=True, qb_factory=lambda c: qb, tr_factory=lambda c: _FakeTR(tr),
             ledger={}, save_ledger=lambda d: saved.append(len(d)), progress=lambda *args: None,
@@ -303,8 +359,9 @@ def test_fast_transfer_checkpoints_and_cancellation(fault):
         assert result['summary'] == reports[-1]['summary']
         assert result['cancelled'] == reports[-1]['cancelled']
     report = reports[-1]
-    assert tr.online == (fault != 'cancel_offline')
-    assert bool(report['recovery_errors']) == (fault == 'cancel_offline')
+    offline = fault in ('cancel_offline', 'cancel_last_write')
+    assert tr.online == (not offline)
+    assert bool(report['recovery_errors']) == offline
     assert report['cancelled'] == fault.startswith('cancel')
     assert report['summary']['ok'] == len(qb.deleted)
     assert set(report['pending_source_hashes']) == set(qb.paused) - set(qb.deleted)
@@ -315,8 +372,10 @@ def test_fast_transfer_checkpoints_and_cancellation(fault):
         assert len(qb.deleted) == 200
         assert report['originally_paused_hashes'] == [hashes[-1]]
         assert any(c['removing_hashes'] == hashes[:200] for c in checkpoints)
-    elif fault == 'success':
+    elif fault in ('success', 'cancel_last_delete'):
         assert sizes == [300, 1]
         assert saved == [200, 301]
+    elif fault == 'cancel_last_write':
+        assert sizes == [300, 1] and not qb.deleted
     else:
         assert sizes == [300] and not qb.deleted

@@ -5,6 +5,7 @@ import base64
 import posixpath
 import re
 import time
+from contextlib import suppress
 from typing import Iterable
 
 from .models import Connection, TransferPathRule
@@ -12,11 +13,12 @@ from .models import Connection, TransferPathRule
 TR_STATUS_STOPPED = 0
 TR_STATUS_CHECK_WAIT = 1
 TR_STATUS_CHECK = 2
+TR_STATUS_SEED = 6
+HANDOVER_FIELDS = ['hashString', 'status', 'percentDone', 'leftUntilDone', 'error', 'errorString']
 STOP_GRACE_SEC = 5.0
 
-QB_BUSY_STATES = frozenset({
-    'checkingUP', 'checkingDL', 'checkingResumeData', 'moving', 'allocating', 'metaDL',
-    'downloading', 'stalledDL', 'queuedDL', 'forcedDL', 'pausedDL', 'stoppedDL',
+QB_COMPLETE_STATES = frozenset({
+    'uploading', 'stalledUP', 'forcedUP', 'queuedUP', 'pausedUP', 'stoppedUP',
 })
 
 DEAD_TRACKER_KEYWORDS = (
@@ -239,6 +241,40 @@ def _parse_tags(raw_tags) -> list[str]:
     return [x.strip() for x in str(raw_tags or '').split(',') if x.strip()]
 
 
+def source_ready(task):
+    return (task.get('progress') == 1 and task.get('amount_left', 0) == 0
+            and task.get('state') in QB_COMPLETE_STATES)
+
+
+def target_ready(row, *, paused=False, allow_tracker_errors=False):
+    return (bool(row) and row.get('percent_done') == 1 and row.get('left_until_done') == 0
+            and row.get('status') == (TR_STATUS_STOPPED if paused else TR_STATUS_SEED)
+            and row.get('error') in ((0, 1, 2) if allow_tracker_errors else (0,)))
+
+
+def handover_states(client, hashes, *, cancel_event, poll_interval, initial=None, paused=False,
+                    allow_tracker_errors=False):
+    """Allow asynchronous startup to settle, without resending any write."""
+    identifiers = ['tr:' + ident for ident in hashes]
+    if not identifiers:
+        return {}
+    observed = {}
+    for attempt in range(6):
+        if cancel_event is not None and cancel_event.is_set():
+            break
+        if attempt and poll_interval > 0:
+            if cancel_event is None:
+                time.sleep(poll_interval)
+            elif cancel_event.wait(poll_interval):
+                break
+        rows = initial if not attempt and initial is not None else client.torrent_rows(HANDOVER_FIELDS, identifiers)
+        observed = {str(row['hash_string']).lower(): row for row in rows if row.get('hash_string')}
+        if all(target_ready(observed.get(ident), paused=paused, allow_tracker_errors=allow_tracker_errors)
+               for ident in hashes):
+            break
+    return observed
+
+
 def preview_transfer(
     *,
     connection: Connection,
@@ -385,7 +421,7 @@ def preview_transfer(
         elif skip_transferred and ledger.get(ledger_key(source_id, target_id, raw_h), {}).get('status') == 'ok':
             status = 'skip_transferred'
             reason = '迁移账本已记录成功（如需重跑可取消“跳过已迁移”）'
-        elif progress < 0.9999 or state_name in QB_BUSY_STATES:
+        elif not source_ready(task):
             status = 'skip_incomplete'
             reason = f'源任务未完成或正在忙碌（进度 {progress * 100:.1f}%，状态 {state_name or "-"}）'
         elif skip_dead and raw_h in dead_reason_by_hash:
@@ -400,7 +436,7 @@ def preview_transfer(
             'hash': raw_h,
             'name': str(task.get('name', '') or raw_h),
             'size': size,
-            'progress': round(progress, 4),
+            'progress': progress,
             'state': state_name,
             'site_name': site_name_by_hash.get(raw_h, ''),
             'tags': tags,
@@ -501,15 +537,29 @@ def execute_transfer(
         raise ValueError('请至少选择一个要迁移的任务')
 
     qb = qb_factory(src_conn)
-    tr = tr_factory(dst_conn)
+    tr = None
+    restore_incomplete_dir = False
+    ledger_dirty = 0
     started_at = time.time()
     results = []
     failed_tr_hashes = []
     paused_source_hashes = []
+    pending_source = set()
+    originally_paused = set()
+    recovery_errors = []
     cancelled = False
     counts_before = None
     counts_after = None
     summary = {'ok': 0, 'skip': 0, 'verify_failed': 0, 'error': 0, 'total': len(requested)}
+
+    def cancel_requested():
+        return cancel_event is not None and cancel_event.is_set()
+
+    def _flush_ledger(force: bool = False):
+        nonlocal ledger_dirty
+        if ledger_dirty and (force or ledger_dirty >= 10):
+            save_ledger(ledger)
+            ledger_dirty = 0
 
     def _build_report() -> dict:
         return {
@@ -524,11 +574,15 @@ def execute_transfer(
             'counts_after': counts_after,
             'failed_tr_hashes': list(failed_tr_hashes),
             'paused_source_hashes': list(paused_source_hashes),
+            'pending_source_hashes': sorted(pending_source),
+            'originally_paused_hashes': sorted(originally_paused & pending_source),
+            'recovery_errors': list(recovery_errors),
             'items': list(results),
         }
 
     try:
         progress(0, len(requested), '正在连接源 qBittorrent 与目标 Transmission...')
+        tr = tr_factory(dst_conn)
         qb.login()
         qb_by_hash = {str(t.get('hash', '')).lower(): t for t in qb.infos() if t.get('hash')}
         tr.login()
@@ -542,11 +596,10 @@ def execute_transfer(
         # If TR has incomplete-dir-enabled=True, temporarily disable it while verifying
         # existing completed files in download-dir, then restore it in finally.
         had_incomplete_dir = bool(getattr(tr, 'session', None) and tr.session.get('incomplete_dir_enabled'))
-        if had_incomplete_dir and hasattr(tr, 'rpc'):
-            try:
+        if had_incomplete_dir and hasattr(tr, 'rpc') and not cancel_requested():
+            with suppress(Exception):
                 tr.rpc('session-set', {'incomplete-dir-enabled': False})
-            except Exception:
-                had_incomplete_dir = False
+                restore_incomplete_dir = True
 
         queue = []
         for raw_h in requested:
@@ -565,8 +618,7 @@ def execute_transfer(
                 results.append({'hash': raw_h, 'name': name, 'status': 'skip', 'message': '迁移账本已记录成功，已跳过'})
                 continue
             prog_val = float(task.get('progress') or 0.0)
-            state_name = str(task.get('state', '') or '')
-            if prog_val < 0.9999 or state_name in QB_BUSY_STATES:
+            if not source_ready(task):
                 summary['skip'] += 1
                 results.append({'hash': raw_h, 'name': name, 'status': 'skip', 'message': f'源任务未完成或忙碌（{prog_val * 100:.1f}%）'})
                 continue
@@ -576,17 +628,11 @@ def execute_transfer(
         active: dict[str, dict] = {}
         pending_switch: list[dict] = []
         window = max(1, min(4, int(verify_concurrency or 2)))
-        ledger_dirty = 0
-
-        def _flush_ledger(force: bool = False):
-            nonlocal ledger_dirty
-            if ledger_dirty and (force or ledger_dirty >= 10):
-                save_ledger(ledger)
-                ledger_dirty = 0
 
         def _record_switch_ok(item: dict):
             nonlocal done_count, ledger_dirty
             raw_h = item['hash']
+            pending_source.discard(raw_h)
             ctx = item['ctx']
             name = ctx['name']
             if switch_mode == 'delete_source':
@@ -606,7 +652,6 @@ def execute_transfer(
                 'target_path': ctx['target_path'], 'at': entry['at'], 'switch_mode': switch_mode,
             }
             ledger_dirty += 1
-            _flush_ledger(False)
             done_count += 1
 
         def _record_switch_err(item: dict, exc: Exception):
@@ -621,14 +666,34 @@ def execute_transfer(
             })
             done_count += 1
 
+        def _apply_batch(items, action):
+            if not items or cancel_requested():
+                return []
+            try:
+                action([item['hash'] for item in items])
+                return items
+            except Exception as exc:
+                if len(items) == 1:
+                    _record_switch_err(items[0], exc)
+                    return []
+            successful = []
+            for item in items:
+                if cancel_requested():
+                    break
+                successful.extend(_apply_batch([item], action))
+            return successful
+
         def _complete_pending_switches(force_wait: bool = False):
-            if not pending_switch:
+            if not pending_switch or cancel_requested():
                 return
             if force_wait:
                 earliest = min(item['ready_at'] for item in pending_switch)
                 wait_s = earliest - time.time()
                 if wait_s > 0:
-                    time.sleep(wait_s)
+                    if cancel_event is None:
+                        time.sleep(wait_s)
+                    elif cancel_event.wait(wait_s):
+                        return
             now_t = time.time()
             due = []
             remaining = []
@@ -641,60 +706,39 @@ def execute_transfer(
             if not due:
                 return
 
-            due_hashes = [item['hash'] for item in due]
-            tr_ids = ['tr:' + h for h in due_hashes]
+            started = _apply_batch(due, lambda batch: tr.start_torrents(['tr:' + ident for ident in batch]))
+            if not started or cancel_requested():
+                return
+            current = handover_states(tr, [item['hash'] for item in started], cancel_event=cancel_event,
+                                      poll_interval=poll_interval)
+            if cancel_requested():
+                return
+            confirmed = []
+            for item in started:
+                if target_ready(current.get(item['hash'])):
+                    confirmed.append(item)
+                else:
+                    _record_switch_err(item, RuntimeError('未确认 TR 已完整接管做种，已保留 qB 任务'))
             if switch_mode == 'delete_source':
-                qb_deleted = False
-                try:
-                    qb.delete_tasks(due_hashes)
-                    qb_deleted = True
-                    tr.start_torrents(tr_ids)
-                except Exception as batch_exc:
-                    if len(due) == 1:
-                        _record_switch_err(due[0], batch_exc)
-                    else:
-                        for item in due:
-                            raw_h = item['hash']
-                            try:
-                                if not qb_deleted:
-                                    qb.delete_tasks([raw_h])
-                                tr.start_torrents(['tr:' + raw_h])
-                                _record_switch_ok(item)
-                            except Exception as exc:
-                                _record_switch_err(item, exc)
-                else:
-                    for item in due:
-                        _record_switch_ok(item)
-            else:
-                try:
-                    tr.start_torrents(tr_ids)
-                except Exception as batch_exc:
-                    if len(due) == 1:
-                        _record_switch_err(due[0], batch_exc)
-                    else:
-                        for item in due:
-                            raw_h = item['hash']
-                            try:
-                                tr.start_torrents(['tr:' + raw_h])
-                                _record_switch_ok(item)
-                            except Exception as exc:
-                                _record_switch_err(item, exc)
-                else:
-                    for item in due:
-                        _record_switch_ok(item)
+                confirmed = _apply_batch(confirmed, qb.delete_tasks)
+            for item in confirmed:
+                _record_switch_ok(item)
+            _flush_ledger()
             progress(done_count, len(requested), f'已处理 {done_count}/{len(requested)} · 成功 {summary["ok"]} / 校验失败 {summary["verify_failed"]}')
 
         def _finish_verified(raw_h: str, ctx: dict, tr_row: dict):
             nonlocal done_count, ledger_dirty
             pct = float(tr_row.get('percent_done') or 0.0)
-            err_code = int(tr_row.get('error') or 0)
             err_str = str(tr_row.get('error_string') or '').strip()
             name = ctx['name']
-            if pct >= 0.9999 and err_code == 0:
+            if cancel_requested():
+                return
+            if target_ready(tr_row, paused=True):
                 if switch_mode in ('pause_source', 'delete_source'):
                     try:
-                        # Always pause qB FIRST so libtorrent cleanly sends event=stopped to the PT tracker,
-                        # then wait stop_grace_sec (non-blocking) before deleting qB task & starting TR.
+                        pending_source.add(raw_h)
+                        if qb_by_hash[raw_h].get('state') in ('pausedUP', 'stoppedUP'):
+                            originally_paused.add(raw_h)
                         qb.pause_tasks([raw_h])
                         grace_val = STOP_GRACE_SEC if stop_grace_sec is None else stop_grace_sec
                         grace = max(0.0, float(grace_val)) if poll_interval > 0 else 0.0
@@ -723,7 +767,7 @@ def execute_transfer(
                     'target_path': ctx['target_path'], 'at': entry['at'], 'switch_mode': switch_mode,
                 }
                 ledger_dirty += 1
-                _flush_ledger(False)
+                _flush_ledger()
             else:
                 summary['verify_failed'] += 1
                 failed_tr_hashes.append(raw_h)
@@ -736,8 +780,8 @@ def execute_transfer(
                 results.append({
                     'hash': raw_h, 'name': name, 'status': 'verify_failed',
                     'source_path': ctx['source_path'], 'target_path': ctx['target_path'],
-                    'percent_done': round(pct, 4),
-                    'message': f'TR 校验仅 {pct * 100:.1f}%，已保持 TR 暂停且未动 qB{err_part}{hint}',
+                    'percent_done': pct,
+                    'message': f'TR 未通过完整性或暂停状态核对（{pct * 100:.6g}%），未动 qB{err_part}{hint}',
                 })
             done_count += 1
             progress(done_count, len(requested), f'已处理 {done_count}/{len(requested)} · 成功 {summary["ok"]} / 校验失败 {summary["verify_failed"]}')
@@ -745,19 +789,20 @@ def execute_transfer(
         idx = 0
         while idx < len(queue) or active or pending_switch:
             _complete_pending_switches(force_wait=False)
-            if cancel_event is not None and cancel_event.is_set():
+            if cancel_requested():
                 cancelled = True
-                if not active and not pending_switch:
-                    break
+                break
 
             # Fill verification window if not cancelled.
-            while not cancelled and idx < len(queue) and len(active) < window:
+            while not cancel_requested() and idx < len(queue) and len(active) < window:
                 raw_h, task = queue[idx]
                 idx += 1
                 name = str(task.get('name', '') or raw_h)
                 src_path = str(task.get('save_path', '') or '').strip()
                 dst_path = convert_path(src_path, path_rules)
                 progress(done_count, len(requested), f'导出并推入 TR：{name[:48]}')
+                if cancel_requested():
+                    break
                 try:
                     raw_bytes = qb.export_torrent(raw_h)
                     meta = inspect_torrent_bytes(raw_bytes)
@@ -777,9 +822,11 @@ def execute_transfer(
                         extra_label=extra_label,
                     )
                     b64 = base64.b64encode(raw_bytes).decode('ascii')
+                    if cancel_requested():
+                        break
                     tr.add_torrents(files=[(raw_h + '.torrent', b64)], save_path=dst_path, tags=labels, paused=True)
                     # Transmission 4.0.x torrent-add may ignore labels; set directly via torrent-set in 1 RPC.
-                    if labels:
+                    if labels and not cancel_requested():
                         try:
                             if hasattr(tr, 'rpc'):
                                 tr.rpc('torrent-set', {'ids': [raw_h], 'labels': labels})
@@ -789,14 +836,16 @@ def execute_transfer(
                             pass
 
                     # Only fetch qB trackers if .torrent lacked announce/trackers (saves 1 HTTP call per torrent)
-                    if not meta['trackers']:
+                    if not meta['trackers'] and not cancel_requested():
                         try:
                             qb_trackers = qb.raw_trackers(raw_h)
-                            if qb_trackers:
+                            if qb_trackers and not cancel_requested():
                                 tr.add_trackers(['tr:' + raw_h], qb_trackers)
                         except Exception:
                             pass
 
+                    if cancel_requested():
+                        break
                     tr.verify_torrents(['tr:' + raw_h])
                     now = time.time()
                     active[raw_h] = {
@@ -819,6 +868,8 @@ def execute_transfer(
                     })
                     progress(done_count, len(requested), f'处理失败：{name[:40]}')
 
+            if cancel_requested():
+                break
             if not active:
                 if pending_switch:
                     _complete_pending_switches(force_wait=True)
@@ -828,6 +879,8 @@ def execute_transfer(
                 time.sleep(poll_interval)
 
             states = tr.torrent_verify_states(['tr:' + h for h in active.keys()])
+            if cancel_requested():
+                break
             now = time.time()
             finished_keys = []
             for raw_h, ctx in active.items():
@@ -890,20 +943,22 @@ def execute_transfer(
         except Exception:
             pass
     finally:
-        if 'ledger_dirty' in locals():
-            _flush_ledger(True)
-        if 'had_incomplete_dir' in locals() and had_incomplete_dir and hasattr(tr, 'rpc'):
-            try:
-                tr.rpc('session-set', {'incomplete-dir-enabled': True})
-            except Exception:
-                pass
-        if on_report is not None:
-            try:
-                on_report(_build_report())
-            except Exception:
-                pass
-        qb.close()
-        tr.close()
+        try:
+            _flush_ledger(force=True)
+        finally:
+            if restore_incomplete_dir:
+                try:
+                    tr.rpc('session-set', {'incomplete-dir-enabled': True})
+                except Exception:
+                    recovery_errors.append('请核对 Transmission 未完成目录设置')
+            if on_report is not None:
+                with suppress(Exception):
+                    on_report(_build_report())
+            with suppress(Exception):
+                qb.close()
+            if tr is not None:
+                with suppress(Exception):
+                    tr.close()
 
     return _build_report()
 

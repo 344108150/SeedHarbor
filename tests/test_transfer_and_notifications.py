@@ -1,6 +1,8 @@
 import importlib
 import time
+from threading import Event
 
+import pytest
 from fastapi.testclient import TestClient
 
 from qbclean import credentials, notifier, transfer
@@ -93,6 +95,9 @@ class _FakeTR:
         return '4.0.5'
 
     def torrent_rows(self, fields, hashes=None):
+        if hashes is not None:
+            return [dict(hash_string=raw, percent_done=1.0, left_until_done=0, status=6, error=0)
+                    for raw in map(TransmissionClient.raw_hash, hashes) if raw in self.started]
         return [{'hash_string': h, 'name': h, 'download_dir': '/data'} for h in self.existing]
 
     def add_torrents(self, *, urls=(), files=(), save_path='', tags=(), paused=False):
@@ -115,7 +120,8 @@ class _FakeTR:
                 out[h] = {'hash_string': h, 'status': transfer.TR_STATUS_CHECK, 'percent_done': 0.5, 'recheck_progress': 0.5, 'error': 0, 'error_string': ''}
             else:
                 outcome = self.outcomes.get(h, {'percent_done': 1.0, 'error': 0, 'error_string': ''})
-                out[h] = {'hash_string': h, 'status': transfer.TR_STATUS_STOPPED, 'recheck_progress': 1.0, **outcome}
+                out[h] = {'hash_string': h, 'status': transfer.TR_STATUS_STOPPED, 'recheck_progress': 1.0,
+                          'left_until_done': 0, **outcome}
         return out
 
     def start_torrents(self, hashes):
@@ -407,7 +413,7 @@ def test_transfer_strict_per_item_stop_grace(monkeypatch):
                 if self._polls[h] < done_poll:
                     out[h] = {'hash_string': h, 'status': transfer.TR_STATUS_CHECK, 'percent_done': 0.5, 'recheck_progress': 0.5, 'error': 0, 'error_string': ''}
                 else:
-                    out[h] = {'hash_string': h, 'status': transfer.TR_STATUS_STOPPED, 'recheck_progress': 1.0, 'percent_done': 1.0, 'error': 0, 'error_string': ''}
+                    out[h] = {'hash_string': h, 'status': transfer.TR_STATUS_STOPPED, 'recheck_progress': 1.0, 'percent_done': 1.0, 'left_until_done': 0, 'error': 0, 'error_string': ''}
             return out
 
         def start_torrents(self, hashes):
@@ -521,7 +527,131 @@ def test_transfer_batched_delete_and_start_with_fallback():
     assert rep3['summary']['ok'] == 1
     assert rep3['summary']['error'] == 1
     assert delete_calls == [[h1, h2], [h1], [h2]]
-    assert start_calls == [['tr:' + h1]]
+    assert start_calls == [['tr:' + h1, 'tr:' + h2]]
+    assert rep3['pending_source_hashes'] == [h2]
+
+
+@pytest.fixture
+def handover():
+    ident = 'a' * 40
+    conn = Connection(qb_url='http://qb.invalid', transmission_url='http://tr.invalid')
+    task = dict(hash=ident, name='Demo', progress=1, state='uploading', save_path='/demo')
+    source = _FakeQB(conn, [task])
+    target = _FakeTR(conn)
+    cancel = Event()
+    reports = []
+
+    def run(**overrides):
+        options = dict(connection=conn, source_id='qb', target_id='transmission', hashes=[ident],
+                       path_rules=[], switch_mode='delete_source', sync_tags=False, sync_category_as_label=False,
+                       extra_label='', verify_concurrency=1, skip_transferred=False, qb_factory=lambda conn: source,
+                       tr_factory=lambda conn: target, ledger={}, save_ledger=lambda ledger: None, progress=lambda *args: None,
+                       cancel_event=cancel, poll_interval=0, on_report=reports.append)
+        return transfer.execute_transfer(**{**options, **overrides})
+
+    return run, source, target, cancel, ident, reports
+
+
+@pytest.mark.parametrize('fields', [dict(percent_done=0.99995), dict(left_until_done=1), dict(left_until_done=None)])
+def test_incomplete_verification_never_switches(handover, fields):
+    run, source, target, _, ident, _ = handover
+    target.outcomes[ident] = {'percent_done': 1, 'error': 0, **fields}
+    assert run()['summary']['verify_failed'] == 1
+    assert not source.paused and not source.deleted and not target.started
+
+
+@pytest.mark.parametrize('fields', [dict(progress=0.99995), dict(amount_left=1), dict(state='missingFiles'),
+                                    dict(state='error'), dict(state='unknown')])
+def test_incomplete_source_is_skipped(handover, fields):
+    run, source, target, *_ = handover
+    source._tasks[0].update(fields)
+    assert run()['summary']['skip'] == 1
+    assert not target.added and not source.paused
+
+
+def test_cancel_during_connection_does_not_touch_session(handover):
+    run, source, target, cancel, _, reports = handover
+    writes = []
+    target.session = {'incomplete_dir_enabled': True}
+    target.login = cancel.set
+    target.rpc = lambda method, params: writes.append(method)
+    assert run()['cancelled'] and reports[-1]['cancelled']
+    assert not writes and not target.added and not source.paused
+
+
+@pytest.mark.parametrize('stage', ['verify', 'pause', 'start', 'confirm'])
+def test_cancel_blocks_next_mutation(handover, stage):
+    run, source, target, cancel, ident, _ = handover
+    owner, method = {'verify': (target, 'torrent_verify_states'), 'pause': (source, 'pause_tasks'),
+                     'start': (target, 'start_torrents'), 'confirm': (target, 'torrent_rows')}[stage]
+    original = getattr(owner, method)
+
+    def interrupt(*args, **kwargs):
+        result = original(*args, **kwargs)
+        if stage != 'confirm' or target.started:
+            cancel.set()
+        return result
+
+    setattr(owner, method, interrupt)
+    report = run()
+    assert report['cancelled'] and not source.deleted and not report['summary']['ok']
+    assert source.paused == ([] if stage == 'verify' else [ident])
+    assert target.started == ([ident] if stage in ('start', 'confirm') else [])
+    assert report['pending_source_hashes'] == source.paused
+
+
+@pytest.mark.parametrize('failure', ['start', 'stopped', 'missing', 'checking', 'queued', 'remaining', 'local_error', 'delayed'])
+def test_handover_before_removal(handover, failure):
+    run, source, target, _, ident, _ = handover
+    original = target.torrent_rows
+    observed = []
+
+    def rows(fields, hashes=None):
+        if hashes is None:
+            return original(fields)
+        assert not source.deleted and target.started == [ident] and 'leftUntilDone' in fields
+        observed.append(True)
+        if failure == 'missing':
+            return []
+        status = {'stopped': 0, 'checking': 2, 'queued': 5, 'delayed': 0 if len(observed) == 1 else 6}.get(failure, 6)
+        return [dict(hash_string=ident, status=status, percent_done=1,
+                     left_until_done=int(failure == 'remaining'), error=3 if failure == 'local_error' else 0)]
+
+    def fail_start(hashes):
+        raise RuntimeError('not started')
+
+    target.torrent_rows = rows
+    if failure == 'start':
+        target.start_torrents = fail_start
+    report = run()
+    if failure == 'delayed':
+        assert len(observed) == 2 and source.deleted == [ident] and report['summary']['ok'] == 1
+    else:
+        assert not source.deleted and report['pending_source_hashes'] == [ident]
+        assert report['summary']['error'] == 1 and not report['summary']['ok']
+
+
+def test_transfer_ledger_failure_restores_settings_reports_and_closes(handover):
+    run, source, target, _, ident, reports = handover
+    events = []
+    target.session = {'incomplete_dir_enabled': True}
+    target.rpc = lambda method, params: events.append(params['incomplete-dir-enabled'])
+    source.close = lambda: events.append('qb')
+    target.close = lambda: events.append('tr')
+
+    def fail_save(ledger):
+        raise OSError('mock disk full')
+
+    with pytest.raises(OSError, match='mock disk full'):
+        run(save_ledger=fail_save)
+    assert events == [False, True, 'qb', 'tr']
+    assert reports[-1]['summary']['ok'] == 1 and source.deleted == [ident]
+
+
+def test_verify_only_remains_paused(handover):
+    run, source, target, *_ = handover
+    assert run(switch_mode='verify_only')['summary']['ok'] == 1
+    assert not source.paused and not source.deleted and not target.started
 
 
 def test_transfer_partial_history_persisted_on_crash(tmp_path, monkeypatch):

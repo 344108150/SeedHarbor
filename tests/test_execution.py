@@ -50,6 +50,196 @@ def test_task_only_execution_never_connects_ssh(env, monkeypatch):
     assert server.state.report["deleted_files"] == []
 
 
+@pytest.fixture
+def cleanup_trace(env, monkeypatch):
+    server, snapshot, _, _, client = env
+    trace, notices = [], []
+    snapshot['disk']['files'][0]['allocated'] = 1024 ** 3
+
+    class NAS:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def run(self, request, **kwargs):
+            trace.append(request['op'])
+            if request['op'] == 'resolve_refs':
+                return {'results': regular_references(request['paths'])}
+            if request['op'] == 'inspect_outcomes':
+                return {'results': [{'path': path, 'status': 'missing'} for path in request['paths']]}
+            return {'results': [{'path': row['path'], 'ok': True} for row in request['files']]}
+
+    def sync(progress):
+        trace.append('sync')
+        server.state.snapshot['needs_refresh'] = False
+
+    monkeypatch.setattr(server, 'nas_client', lambda connection: NAS())
+    monkeypatch.setattr(server, 'sync_qb', sync)
+    monkeypatch.setattr(client, 'close', lambda self: trace.append('closed'))
+    monkeypatch.setattr(server.state.notifier, 'dispatch',
+                        lambda settings, kind, **fields: notices.append((kind, fields)))
+    return trace, notices
+
+
+@pytest.mark.parametrize('delete_files', [True, False])
+def test_cancel_during_task_removal_stops_before_files_and_finishes_journal(env, cleanup_trace, monkeypatch, delete_files):
+    server, _, removed, build, client = env
+    trace, notices = cleanup_trace
+    original = client.delete_tasks
+
+    def cancel_during_write(self, hashes):
+        server.cancel_job()
+        original(self, hashes)
+
+    monkeypatch.setattr(client, 'delete_tasks', cancel_during_write)
+    plan = build(delete_files)
+    job = server.start_job('cleanup', lambda progress: server.execute_and_sync(plan, progress), kind='execute')
+    for attempt in range(500):
+        if server.state.job_cancel is None:
+            break
+        time.sleep(0.01)
+    assert server.state.job_cancel is None and job['status'] == 'cancelled'
+    assert removed == [A] and 'delete' not in trace and 'rmdir' not in trace
+    assert 'closed' in trace and 'sync' not in trace and not notices
+    report = server.execution_history.load(server.DATA / 'execution-test.json')
+    assert report['status'] == 'cancelled' and report['finished']
+    assert report['verification']['status'] == 'verified' and report['removed_tasks'] == [A]
+    assert not server.operations.pending(report) and server.state.snapshot['needs_refresh']
+
+
+def test_cancel_at_file_dispatch_discards_only_unsent_batch(env, cleanup_trace):
+    server, _, removed, build, _ = env
+    trace, notices = cleanup_trace
+
+    def cancel_before_delete(done, total, message):
+        if message.startswith('删除审核过'):
+            raise server.JobCancelled('cancelled')
+
+    with pytest.raises(server.JobCancelled):
+        server.execute_and_sync(build(True), cancel_before_delete)
+    report = server.execution_history.load(server.DATA / 'execution-test.json')
+    assert report['status'] == 'cancelled' and report['removed_tasks'] == removed == [A]
+    assert [operation['kind'] for operation in report['operations']] == ['tasks']
+    assert not server.operations.pending(report) and not report['pending_metadata']
+    assert not report['deleted_files'] and 'delete' not in trace and 'inspect_outcomes' not in trace
+    assert not notices
+
+
+def test_failed_prewrite_checkpoint_does_not_reconcile_unsent_files(env, cleanup_trace, monkeypatch):
+    server, _, removed, build, _ = env
+    trace, _ = cleanup_trace
+    original = server.checkpoint_report
+
+    def checkpoint(report):
+        if any(operation['kind'] == 'files' for operation in server.operations.pending(report)):
+            raise OSError('mock disk full')
+        original(report)
+
+    monkeypatch.setattr(server, 'checkpoint_report', checkpoint)
+    with pytest.raises(OSError, match='mock disk full'):
+        server.execute_plan(build(True), lambda *args: None)
+    report = server.execution_history.load(server.DATA / 'execution-test.json')
+    assert report['status'] == 'error' and report['removed_tasks'] == removed == [A]
+    assert 'delete' not in trace and 'inspect_outcomes' not in trace
+    assert not report['deleted_files'] and not report['pending_metadata']
+
+
+def test_confirmed_reclaim_counts_only_complete_link_groups(env):
+    server, *_ = env
+    estimate = server.execution_history.confirmed_reclaim
+    files = {path: dict(path=path, dev=1, ino=2, allocated=4096, nlink=2) for path in ('first', 'second')}
+    assert estimate(files, ['first']) == 0
+    assert estimate(files, ['first', 'second']) == 4096
+    assert estimate(files, ['missing']) is None
+    files['first']['allocated'] = None
+    assert estimate(files, ['first']) is None
+
+
+def test_cleanup_notices_use_confirmed_estimate_and_observed_delta(env, cleanup_trace, monkeypatch):
+    server, _, _, build, _ = env
+    _, notices = cleanup_trace
+    original = server.verify_report
+
+    def verify(report, reader):
+        original(report, reader)
+        volume = dict(dev=1, fsid=2, total=4 * 1024 ** 3, path='/data', checked_at=1)
+        report['space'] = {key: {'volumes': [dict(volume, available=amount)]}
+                           for key, amount in [('before', 0), ('after', 512 * 1024 ** 2)]}
+
+    monkeypatch.setattr(server, 'verify_report', verify)
+    server.execute_and_sync(build(True), lambda *args: None)
+    assert len(notices) == 1
+    kind, fields = notices[0]
+    assert kind == 'cleanup' and not fields['is_error']
+    assert '预计释放 1.00 GiB' in fields['body'] and '+0.50 GiB' in fields['body']
+
+
+def test_failed_cleanup_does_not_send_success(env, cleanup_trace):
+    server, snapshot, _, build, _ = env
+    _, notices = cleanup_trace
+    plan = build()
+    snapshot['torrents'][0]['save_path'] = '/changed'
+    with pytest.raises(ValueError):
+        server.execute_and_sync(plan, lambda *args: None)
+    assert not notices
+
+
+def test_cleanup_notification_warns_on_sync_failure(env, cleanup_trace, monkeypatch):
+    server, _, _, build, _ = env
+    _, notices = cleanup_trace
+
+    def offline(progress):
+        raise RuntimeError('offline')
+
+    monkeypatch.setattr(server, 'sync_qb', offline)
+    server.execute_and_sync(build(), lambda *args: None)
+    assert len(notices) == 1 and notices[0][1]['is_error']
+    assert '自动同步未完成' in notices[0][1]['body']
+    assert '释放' not in notices[0][1]['body']
+
+
+@pytest.mark.parametrize('status', ['cancelled', 'error'])
+def test_cleanup_disk_sync_does_not_report_false_success(env, cleanup_trace, monkeypatch, status):
+    server, snapshot, _, build, _ = env
+    _, notices = cleanup_trace
+    server.state.connection.ssh_enabled = True
+    server.state.connection.ssh_host = 'mock.invalid'
+    server.state.disk_cache = snapshot['disk']
+
+    def interrupted(progress, force):
+        if status == 'cancelled':
+            raise server.JobCancelled('cancelled')
+        raise RuntimeError('offline')
+
+    monkeypatch.setattr(server, 'sync_disk', interrupted)
+    server.execute_and_sync(build(True), lambda *args: None, auto_sync_disk=True)
+    report = server.execution_history.load(server.DATA / 'execution-test.json')
+    assert report['status'] == 'done' and report['auto_sync']['status'] == status
+    assert server.state.snapshot['needs_refresh']
+    if status == 'cancelled':
+        assert not notices
+    else:
+        assert len(notices) == 1 and notices[0][1]['is_error']
+
+
+def test_cleanup_closes_client_on_final_checkpoint_failure(env, cleanup_trace, monkeypatch):
+    server, _, _, build, _ = env
+    trace, _ = cleanup_trace
+    original = server.checkpoint_report
+
+    def checkpoint(report):
+        if report.get('finished'):
+            raise OSError('mock disk full')
+        original(report)
+
+    monkeypatch.setattr(server, 'checkpoint_report', checkpoint)
+    with pytest.raises(OSError, match='mock disk full'):
+        server.execute_plan(build(), lambda *args: None)
+    assert 'closed' in trace
+
+
 def test_task_changes_abort_before_first_mutation(env):
     server, snapshot, deleted, plan, _ = env
     p = plan()

@@ -23,6 +23,13 @@ def valid_id(ident):
     return isinstance(ident, str) and bool(re.fullmatch(r'[A-Za-z0-9_-]{1,100}', ident))
 
 
+def confirmed_reclaim(files, paths):
+    selected = [files.get(path, {}) for path in paths]
+    if any(row.get(key) is None for row in selected for key in ('allocated', 'nlink', 'dev', 'ino')):
+        return None
+    return storage_estimate(selected)['estimated_reclaim']
+
+
 def summary(report, running=False):
     status = report.get('status', 'error')
     if status == 'running' and not running:
@@ -70,11 +77,10 @@ def detail(directory, ident, current=None, running=False):
                 'downloader': 'Transmission' if h.startswith('tr:') else 'qBittorrent'} for h in report.get('removed_tasks', [])]
     deleted = [{'path': path, 'size': files.get(path, {}).get('size')} for path in report.get('deleted_files', [])]
     known = all(f['size'] is not None for f in deleted)
-    reclaim_known = all(all(k in files.get(f['path'], {}) for k in ('allocated', 'nlink', 'dev', 'ino')) for f in deleted)
     removed_ids, deleted_paths = set(report.get('removed_tasks', [])), set(report.get('deleted_files', []))
     return {'summary': summary(report, running), 'removed_tasks': removed, 'deleted_files': deleted,
             'deleted_bytes': sum(f['size'] for f in deleted) if known else None,
-            'estimated_reclaim': storage_estimate([files[f['path']] for f in deleted])['estimated_reclaim'] if reclaim_known else None,
+            'estimated_reclaim': confirmed_reclaim(files, report.get('deleted_files', [])),
             'removed_directories': report.get('removed_directories', []),
             'kept_directories': report.get('kept_directories', []), 'skipped': report.get('skipped', []),
             'reference_check': report.get('reference_check'), 'auto_sync': report.get('auto_sync'),
