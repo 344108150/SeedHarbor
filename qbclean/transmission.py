@@ -423,7 +423,7 @@ class TransmissionClient(TorrentReader):
         if not hashes:
             return {}
         rows = self.torrent_rows(
-            ['hashString', 'status', 'percentDone', 'leftUntilDone', 'recheckProgress', 'error', 'errorString', 'name', 'downloadDir', 'addedDate'],
+            ['id', 'hashString', 'status', 'percentDone', 'leftUntilDone', 'recheckProgress', 'error', 'errorString', 'name', 'downloadDir', 'addedDate'],
             hashes,
         )
         return {str(row.get('hash_string', '')).lower(): row for row in rows if row.get('hash_string')}
@@ -441,6 +441,7 @@ class TransmissionClient(TorrentReader):
             self.rpc('torrent-add', args)
             added += 1
         added_hashes = []
+        added_ids = {}
         for _, b64 in files:
             args = {'metainfo': b64, 'paused': bool(paused)}
             if save_path:
@@ -450,12 +451,15 @@ class TransmissionClient(TorrentReader):
             receipt = self.rpc('torrent-add', args)
             if 'torrent_duplicate' in receipt:
                 continue
-            created = receipt.get('torrent_added', {}).get('hash_string')
+            torrent = receipt.get('torrent_added', {})
+            created = torrent.get('hash_string')
             if not created:
                 raise RuntimeError('Transmission 未确认新建任务')
             added_hashes.append(str(created).lower())
+            if type(torrent.get('id')) is int:
+                added_ids[added_hashes[-1]] = torrent['id']
             added += 1
-        return {'added': added, 'added_hashes': added_hashes}
+        return {'added': added, 'added_hashes': added_hashes, 'added_ids': added_ids}
 
     def update_labels(self, hashes, *, action, tags=(), old_tag='', new_tag=''):
         rows = self.torrent_rows(['hashString', 'labels'], hashes)

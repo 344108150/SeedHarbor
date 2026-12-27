@@ -53,9 +53,10 @@ class _FakeQB:
 
 
 class _FakeTRState:
-    def __init__(self):
+    def __init__(self, download_dir='/dl'):
         self.online = True
         self.rows = []
+        self.download_dir = download_dir
 
 
 class _FakeTR:
@@ -70,7 +71,7 @@ class _FakeTR:
     def torrent_rows(self, fields, hashes=None):
         if not self.state.online:
             raise RuntimeError('connection refused')
-        return [dict(row, added_date=123) for row in self.state.rows
+        return [dict({'added_date': 100, 'download_dir': self.state.download_dir}, **row) for row in self.state.rows
                 if hashes is None or 'tr:' + row['hash_string'] in hashes]
 
     def close(self):
@@ -154,7 +155,7 @@ def test_fast_transfer_enforces_stat_and_post_restart_rpc_gates():
         ssh_enabled=True, ssh_host='127.0.0.1', ssh_username='user',
     )
     qb_holder = {}
-    tr_state = _FakeTRState()
+    tr_state = _FakeTRState('/tr')
     ssh_inst = _FakeSSH(tr_state, {
         h_ok: {'ok': True, 'mtimes': [1700000000], 'error': ''},
         h_bad_stat: {'ok': False, 'mtimes': [], 'error': '文件不存在或无权读取：Missing.mkv'},
@@ -225,7 +226,7 @@ def test_fast_handover_gate(mode, status, pct, remaining, error, success, monkey
     conn = Connection(qb_url='http://qb.invalid', transmission_url='http://tr.invalid', ssh_host='mock.invalid')
     task = dict(hash=ident, name='Demo', progress=1, state='uploading', save_path='/demo')
     source = _FakeQB(conn, [task], {ident: _single_file_torrent('Demo', 500)})
-    state = _FakeTRState()
+    state = _FakeTRState('/demo')
     remote = _FakeSSH(state, {ident: dict(ok=True, mtimes=[123])})
     original = remote.run_cmd
 
@@ -276,7 +277,7 @@ def test_fast_transfer_live_checks_and_recovery(case, monkeypatch):
     source = _FakeQB(conn, tasks, {ident: _single_file_torrent(ident, 100) for ident in hashes})
     if case == 'missing_left':
         source.tasks[0].pop('amount_left')
-    state, cancel, reports = _FakeTRState(), Event(), []
+    state, cancel, reports = _FakeTRState('/demo'), Event(), []
     monkeypatch.setattr(fast_transfer.time, 'sleep', lambda seconds: None)
 
     class Remote(_FakeSSH):

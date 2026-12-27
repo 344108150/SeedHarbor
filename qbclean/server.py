@@ -20,7 +20,7 @@ from .engine import analyze, file_refs, make_plan, root_paths, discovered_roots,
 from .models import (BatchMoveLocation, BatchTagUpdate, BatchTrackerUpdate, BonusRuleUpdate, ColumnFilter, Connection, Execute, FilterPreset, MediaBatch,
                      MediaConfirm, MediaSearch, NotificationSettings, NotificationTestRequest, Policy, ProfileGroupDefinition, ProfileGroupsUpdate, ReleaseGroupMapping,
                      ResourceFilterState, ResourceSites, Selection, SiteProfileUpdate, SiteRule, TableSort, Thresholds,
-                     TorrentAdd, TorrentFileUpload, TransferCleanupFailedRequest, TransferCleanupSourceRequest, TransferExecuteRequest, TransferPathRule, TransferPreviewRequest, TransferResetLedgerRequest)
+                     TorrentAdd, TorrentFileUpload, TransferCleanupFailedRequest, TransferCleanupSourceRequest, TransferExecuteRequest, TransferPathRule, TransferPreviewRequest, TransferReconcileRequest, TransferResetLedgerRequest)
 from .connection_status import ConnectionStatus
 from .site_profiles import profile_for, profile_groups, GROUPS as PROFILE_GROUPS, CATALOG as PROFILE_CATALOG
 from .site_manager import ManagedSite, SiteDirectory, catalog_entries, updated_directory
@@ -49,6 +49,7 @@ from . import diagnostics, settings_transfer
 from .treemap import DiskTree
 from .updates import UpdateManager
 from .notifier import Notifier
+from .transfer_contract import load_reports
 from .api import (catalog as catalog_routes, connections as connection_routes,
                   diagnostics as diagnostic_routes, history as history_routes,
                   notifications as notification_routes,
@@ -73,7 +74,7 @@ ALLOWED_ERROR_FIELDS = frozenset().union(*(
         MediaSearch, MediaConfirm, MediaBatch, TorrentAdd, TorrentFileUpload,
         BatchTagUpdate, BatchTrackerUpdate, BatchMoveLocation,
         NotificationSettings, NotificationTestRequest,
-        TransferPathRule, TransferPreviewRequest, TransferExecuteRequest, TransferCleanupFailedRequest, TransferCleanupSourceRequest, TransferResetLedgerRequest,
+        TransferPathRule, TransferPreviewRequest, TransferExecuteRequest, TransferCleanupFailedRequest, TransferCleanupSourceRequest, TransferReconcileRequest, TransferResetLedgerRequest,
     )
 ))
 
@@ -240,12 +241,15 @@ class State:
         self.notifier = Notifier()
         raw_transfer_ledger = read('transfer-ledger.json', {})
         self.transfer_ledger = raw_transfer_ledger if isinstance(raw_transfer_ledger, dict) else {}
-        self.transfer_report = read('transfer-last-report.json', None)
+        self.transfer_report = load_reports(read('transfer-last-report.json', None),
+                                            read('transfer-checkpoint.json', None))
         raw_transfer_history = read('transfer-history.json', [])
         self.transfer_history = raw_transfer_history if isinstance(raw_transfer_history, list) else []
+        raw_transfer_audit = read('transfer-audit.json', [])
+        self.transfer_audit = raw_transfer_audit if isinstance(raw_transfer_audit, list) else []
         if not self.transfer_history and isinstance(self.transfer_report, dict):
             self.transfer_history = [{
-                'id': f"tr-{int(self.transfer_report.get('started_at', 0))}",
+                'id': f"tr-{self.transfer_report.get('report_id') or int(self.transfer_report.get('started_at') or 0)}",
                 'source_id': self.transfer_report.get('source_id'),
                 'target_id': self.transfer_report.get('target_id'),
                 'switch_mode': self.transfer_report.get('switch_mode'),

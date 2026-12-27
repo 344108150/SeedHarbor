@@ -26,12 +26,14 @@ import httpx
 import paramiko
 
 from .models import Connection, TransferPathRule
+from .transfer_contract import normalize_report
 from .torrent_reader import bounded_reads
 from .transfer import (
     HANDOVER_FIELDS,
     STOP_GRACE_SEC,
     _bdecode_at,
     _compute_labels,
+    _target_owned,
     convert_path,
     handover_states,
     ledger_key,
@@ -658,6 +660,7 @@ def execute_fast_transfer(
     results = []
     failed_tr_hashes = []
     target_added = {}
+    target_paths = {}
     pending_targets = set()
     qb_by_hash = {}
     paused_source_hashes = []
@@ -695,10 +698,11 @@ def execute_fast_transfer(
             checkpoint(_build_report())
 
     def _build_report() -> dict:
-        return {
+        return normalize_report({
             'source_id': source_id,
             'target_id': target_id,
             'switch_mode': switch_mode,
+            'phase': phase,
             'fast_mode': True,
             'backup_path': backup_path,
             'started_at': started_at,
@@ -709,9 +713,11 @@ def execute_fast_transfer(
             'counts_after': dict(counts_after) if counts_after is not None else None,
             'failed_tr_hashes': list(failed_tr_hashes),
             'target_added': dict(target_added),
+            'target_paths': dict(target_paths),
             'pending_target_hashes': sorted(pending_targets),
             'paused_source_hashes': list(paused_source_hashes),
-            'source_added': {ident: qb_by_hash[ident].get('added_on') for ident in paused_source_hashes},
+            'source_added': {ident: qb_by_hash[ident].get('added_on') for ident in pending_source.union(paused_source_hashes)},
+            'source_paths': {ident: qb_by_hash[ident].get('save_path') for ident in pending_source.union(paused_source_hashes)},
             'pending_source_hashes': sorted(pending_source),
             'originally_paused_hashes': sorted(originally_paused & pending_source),
             'removing_hashes': list(removing),
@@ -722,7 +728,7 @@ def execute_fast_transfer(
             'items': [*results, *({'hash': ident, 'name': qb_by_hash[ident].get('name') or ident,
                                    'status': 'pending', 'message': '极速写入或重启结果未确认，请核对 TR 任务'}
                                   for ident in sorted(pending_targets))],
-        }
+        })
 
     try:
         progress(0, len(requested), '极速模式：正在连接 qB、TR 与 NAS SSH...')
@@ -931,6 +937,8 @@ def execute_fast_transfer(
         if stop_cmd:
             progress(0, len(verified_hashes), '正在停止 Transmission 服务以安全写入 .resume...')
             check_cancel()
+            save_progress()
+            check_cancel()
             stop_attempted = True
             rc, out, err = ssh.run_cmd(stop_cmd, use_sudo=True, timeout=45)
             if rc != 0:
@@ -970,6 +978,9 @@ def execute_fast_transfer(
             check_cancel()
             chunk_hashes = {item['hash'] for item in chunk}
             pending_targets.update(chunk_hashes)
+            target_paths.update({ident: verified_map[ident]['target_path'] for ident in chunk_hashes})
+            save_progress()
+            check_cancel()
             inject_res = ssh.inject_resume_bundle(
                 clean_cfg, chunk, use_sudo=True, create_backup=(idx == 0)
             ) if idx > 0 else ssh.inject_resume_bundle(clean_cfg, chunk, use_sudo=True)
@@ -986,14 +997,14 @@ def execute_fast_transfer(
                 summary['skip'] += 1
                 results.append({'hash': ident, 'name': verified_map[ident]['name'], 'status': 'skip',
                                 'message': '已有目标配置，本次未写入，已保留两端任务'})
-            if idx == 0:
-                save_progress()
+            save_progress()
 
         check_cancel()
         begin_phase('restart')
         # 7. Start Transmission & wait for RPC online
         if start_cmd:
             progress(0, len(verified_hashes), '写入完成！正在重新启动 Transmission 并核对加载结果...')
+            save_progress()
             check_cancel()
             start_attempted = True
             rc, out, err = ssh.run_cmd(start_cmd, use_sudo=True, timeout=45)
@@ -1033,9 +1044,16 @@ def execute_fast_transfer(
         for raw_h, ctx in verified_map.items():
             if raw_h not in written_set:
                 continue
+            target_paths[raw_h] = ctx['target_path']
             pending_targets.discard(raw_h)
             row = tr_after_map.get(raw_h)
             pct = float((row or {}).get('percent_done') or 0.0)
+            expected_added = qb_by_hash[raw_h].get('added_on')
+            if not _target_owned(row, expected_added, ctx['target_path']):
+                pending_targets.add(raw_h)
+                summary['verify_failed'] += 1
+                continue
+            target_added[raw_h] = expected_added
             # Transmission error codes: 0=OK, 1=TRACKER_WARNING, 2=TRACKER_ERROR, 3=LOCAL_ERROR.
             # Transient tracker warnings/errors right after restart do not mean local files failed.
             if target_ready(row, paused=switch_mode == 'verify_only', allow_tracker_errors=True):
@@ -1044,7 +1062,6 @@ def execute_fast_transfer(
                 summary['verify_failed'] += 1
                 if row:
                     failed_tr_hashes.append(raw_h)
-                    target_added[raw_h] = row.get('added_date')
                 err_s = str((row or {}).get('error_string') or '').strip()
                 results.append({
                     'hash': raw_h, 'name': ctx['name'], 'status': 'verify_failed',
@@ -1088,7 +1105,8 @@ def execute_fast_transfer(
                 progress(i, len(confirmed_hashes), f'正在移除 qB 旧任务（保留文件） {i}/{len(confirmed_hashes)}')
                 save_progress()
                 check_cancel()
-                completed, failure = remove_sources(qb, tr, removing, qb_by_hash, allow_tracker_errors=True,
+                expected_targets = {ident: (target_added.get(ident), verified_map[ident]['target_path']) for ident in removing}
+                completed, failure = remove_sources(qb, tr, removing, qb_by_hash, expected_targets, allow_tracker_errors=True,
                                                     cancel_event=cancel_event, poll_interval=0.1)
                 removing = [ident for ident in removing if ident not in completed]
                 if completed:

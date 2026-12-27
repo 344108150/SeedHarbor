@@ -50,7 +50,7 @@ class _FakeHttpClient:
 class _FakeQB:
     def __init__(self, conn, tasks, *, version='v4.6.5', trackers=None, raw_torrents=None):
         self.conn = conn
-        self._tasks = [dict({'amount_left': 0}, **task) for task in tasks]
+        self._tasks = [dict({'amount_left': 0, 'added_on': 100}, **task) for task in tasks]
         self._version = version
         self._trackers = trackers or {}
         self._raw = raw_torrents or {}
@@ -94,14 +94,16 @@ class _FakeTR:
         self.deleted = []
         self._polls = {}
         self.loaded = set()
+        self.paths = {}
 
     def login(self):
         return '4.0.5'
 
     def torrent_rows(self, fields, hashes=None):
         if hashes is not None:
-            return [dict(hash_string=raw, percent_done=1.0 if raw in self.started else 0,
-                         left_until_done=0, status=6 if raw in self.started else 0, error=0, added_date=123)
+            return [dict(id=12, hash_string=raw, percent_done=1.0 if raw in self.started else 0,
+                         left_until_done=0, status=6 if raw in self.started else 0, error=0, added_date=123,
+                         download_dir=self.paths.get(raw, ''))
                     for raw in map(TransmissionClient.raw_hash, hashes) if raw in self.loaded - set(self.deleted)]
         return [{'hash_string': raw, 'name': raw, 'download_dir': '/data'}
                 for raw in (self.existing | self.loaded) - set(self.deleted)]
@@ -110,7 +112,8 @@ class _FakeTR:
         self.added.append({'files': files, 'save_path': save_path, 'tags': list(tags), 'paused': paused})
         added = [name.removesuffix('.torrent') for name, data in files]
         self.loaded.update(added)
-        return {'added': len(files), 'added_hashes': added}
+        self.paths.update(dict.fromkeys(added, save_path))
+        return {'added': len(files), 'added_hashes': added, 'added_ids': dict.fromkeys(added, 12)}
 
     def add_trackers(self, hashes, urls):
         raw = [TransmissionClient.raw_hash(h) for h in hashes]
@@ -128,8 +131,8 @@ class _FakeTR:
                 out[h] = {'hash_string': h, 'status': transfer.TR_STATUS_CHECK, 'percent_done': 0.5, 'recheck_progress': 0.5, 'error': 0, 'error_string': ''}
             else:
                 outcome = self.outcomes.get(h, {'percent_done': 1.0, 'error': 0, 'error_string': ''})
-                out[h] = {'hash_string': h, 'status': transfer.TR_STATUS_STOPPED, 'recheck_progress': 1.0,
-                          'left_until_done': 0, 'added_date': 123, **outcome}
+                out[h] = {'id': 12, 'hash_string': h, 'status': transfer.TR_STATUS_STOPPED, 'recheck_progress': 1.0,
+                          'left_until_done': 0, 'added_date': 123, 'download_dir': self.paths.get(h, ''), **outcome}
         return out
 
     def start_torrents(self, hashes):
@@ -420,7 +423,7 @@ def test_transfer_strict_per_item_stop_grace(monkeypatch):
                 if self._polls[h] < done_poll:
                     out[h] = {'hash_string': h, 'status': transfer.TR_STATUS_CHECK, 'percent_done': 0.5, 'recheck_progress': 0.5, 'error': 0, 'error_string': ''}
                 else:
-                    out[h] = {'hash_string': h, 'status': transfer.TR_STATUS_STOPPED, 'recheck_progress': 1.0, 'percent_done': 1.0, 'left_until_done': 0, 'error': 0, 'error_string': ''}
+                    out[h] = {'id': 12, 'hash_string': h, 'status': transfer.TR_STATUS_STOPPED, 'recheck_progress': 1.0, 'percent_done': 1.0, 'left_until_done': 0, 'error': 0, 'error_string': '', 'added_date': 123, 'download_dir': self.paths[h]}
             return out
 
         def start_torrents(self, hashes):
@@ -655,6 +658,36 @@ def test_cancel_after_add_records_pending_target(handover):
     assert report['items'][0]['status'] == 'pending' and not report['failed_tr_hashes']
 
 
+def test_lost_target_add_reply_is_not_replayed(handover):
+    run, source, target, _, ident, _ = handover
+    checkpoints = []
+    add = target.add_torrents
+
+    def lose_reply(**kwargs):
+        assert checkpoints[-1]['pending_target_hashes'] == [ident]
+        add(**kwargs)
+        raise TimeoutError('mock lost add reply')
+
+    target.add_torrents = lose_reply
+    report = run(checkpoint=checkpoints.append)
+    assert report['state'] == 'pending_review' and report['pending_target_hashes'] == [ident]
+    assert not source.paused and not source.deleted and not target.verified
+    assert run()['summary']['skip'] == 1
+    assert len(target.added) == 1
+
+
+def test_checkpoint_write_failure_blocks_target_add(handover):
+    run, source, target, _, _, _ = handover
+
+    def unavailable(report):
+        if report['pending_target_hashes']:
+            raise OSError('mock disk full')
+
+    report = run(checkpoint=unavailable)
+    assert report['state'] == 'pending_review'
+    assert not target.added and not source.paused and not source.deleted
+
+
 def test_duplicate_add_never_claims_existing_target(handover):
     run, source, target, *_ = handover
     target.add_torrents = lambda **kwargs: {'added': 0, 'added_hashes': []}
@@ -712,7 +745,7 @@ def test_cancel_blocks_next_mutation(handover, stage):
     assert report['pending_source_hashes'] == source.paused
 
 
-@pytest.mark.parametrize('failure', ['start', 'stopped', 'missing', 'checking', 'queued', 'remaining', 'local_error', 'delayed'])
+@pytest.mark.parametrize('failure', ['start', 'stopped', 'missing', 'checking', 'queued', 'remaining', 'local_error', 'replaced', 'delayed'])
 def test_handover_before_removal(handover, failure):
     run, source, target, _, ident, _ = handover
     original = target.torrent_rows
@@ -730,8 +763,9 @@ def test_handover_before_removal(handover, failure):
         if failure == 'missing':
             return []
         status = {'stopped': 0, 'checking': 2, 'queued': 5, 'delayed': 0 if len(observed) == 1 else 6}.get(failure, 6)
-        return [dict(hash_string=ident, status=status, percent_done=1,
-                     left_until_done=int(failure == 'remaining'), error=3 if failure == 'local_error' else 0)]
+        return [dict(id=13 if failure == 'replaced' else 12, hash_string=ident, status=status, percent_done=1,
+                     left_until_done=int(failure == 'remaining'), error=3 if failure == 'local_error' else 0,
+                     added_date=123, download_dir='/demo')]
 
     def fail_start(hashes):
         raise RuntimeError('not started')
@@ -797,7 +831,7 @@ def manual_cleanup(tmp_path, monkeypatch, handover):
         yield server, source, target, ident, start, post
 
 
-@pytest.mark.parametrize('case', ['missing', 'running', 'readded', 'offline', 'foreign', 'rerouted', 'stale', 'ignored', 'ok'])
+@pytest.mark.parametrize('case', ['missing', 'running', 'readded', 'target_readded', 'target_moved', 'offline', 'foreign', 'rerouted', 'stale', 'legacy', 'ignored', 'ok'])
 def test_manual_source_cleanup_requires_live_pair_and_current_report(manual_cleanup, case):
     server, source, target, ident, start, post = manual_cleanup
     report_id = start()
@@ -808,6 +842,10 @@ def test_manual_source_cleanup_requires_live_pair_and_current_report(manual_clea
         source._tasks[0]['state'] = 'uploading'
     elif case == 'readded':
         source._tasks[0]['added_on'] += 1
+    elif case in ('target_readded', 'target_moved'):
+        rows = target.torrent_rows
+        changed = {'added_date': 124} if case == 'target_readded' else {'download_dir': '/other'}
+        target.torrent_rows = lambda *args: [dict(row, **changed) for row in rows(*args)]
     elif case == 'offline':
         def offline(*args):
             raise TimeoutError()
@@ -818,6 +856,8 @@ def test_manual_source_cleanup_requires_live_pair_and_current_report(manual_clea
         server.state.connection.transmission_url = 'http://other.invalid'
     elif case == 'stale':
         request['report_id'] = 'stale'
+    elif case == 'legacy':
+        server.state.transfer_report.pop('schema_version')
     elif case == 'ignored':
         source.delete_tasks = lambda hashes: None
     response = post('cleanup-source', **request)
@@ -850,6 +890,102 @@ def test_manual_failed_cleanup_only_removes_owned_failures(manual_cleanup, case)
     if case == 'ok':
         assert not server.state.transfer_report['failed_tr_hashes']
         assert post('cleanup-failed', **request).status_code == 409
+
+
+def test_reconcile_checks_live_pair_without_writes(manual_cleanup, monkeypatch):
+    server, source, target, ident, start, post = manual_cleanup
+    report_id = start()
+    saved = (server.DATA / 'transfer-last-report.json').read_bytes()
+    source.pause_tasks = source.delete_tasks = target.start_torrents = target.delete_tasks = (
+        lambda *args: pytest.fail('read-only reconciliation must not mutate downloaders'))
+    response = post('reconcile', report_id=report_id)
+    assert response.status_code == 200
+    item, = response.json()['items']
+    assert item['hash'] == ident and item['report_status'] == 'ok'
+    assert item['source_ready'] and item['target_ready'] and item['safe_actions'] == ['cleanup_source']
+    rows = target.torrent_rows
+    monkeypatch.setattr(target, 'torrent_rows', lambda *args: [dict(row, download_dir='/other') for row in rows(*args)])
+    item, = post('reconcile', report_id=report_id).json()['items']
+    assert not item['target_owned'] and not item['safe_actions']
+    assert post('reconcile', report_id=report_id, hashes=['b' * 40]).status_code == 409
+    assert post('reconcile', report_id='different').status_code == 409
+    assert (server.DATA / 'transfer-last-report.json').read_bytes() == saved
+    audit, = server.state.transfer_audit
+    assert audit['tasks'] == {ident: 'ok'} and audit['event'] == 'transfer_finished'
+    assert 'name' not in audit and 'source_path' not in audit and 'target_path' not in audit
+
+
+def test_restart_loads_active_checkpoint_without_overwriting_last_complete(manual_cleanup, monkeypatch):
+    server, source, target, ident, start, post = manual_cleanup
+    report_id = start()
+    final = server.state.transfer_report
+    assert server.State().transfer_report == final
+    report_path = server.DATA / 'transfer-last-report.json'
+    saved = report_path.read_bytes()
+    checkpoint = {**final, 'report_id': 'interrupted-demo', 'state': 'running', 'finished_at': None,
+                  'pending_source_hashes': [ident]}
+    server.save('transfer-checkpoint.json', checkpoint, durable=True)
+    restarted = server.State()
+    restarted.connection = source.conn
+    monkeypatch.setattr(server, 'state', restarted)
+    recovered = restarted.transfer_report
+    assert recovered['report_id'] != report_id and recovered['state'] == 'pending_review'
+    assert recovered['interrupted'] and recovered['finished_at'] is None
+    with TestClient(server.app):
+        item, = post('reconcile', report_id=recovered['report_id']).json()['items']
+        assert item['source_ready'] and item['target_ready'] and not item['safe_actions']
+        assert post('cleanup-source', report_id=recovered['report_id'], hashes=[ident]).status_code == 409
+    assert not source.deleted and not target.deleted and report_path.read_bytes() == saved
+
+
+@pytest.mark.parametrize('failed_file', ['transfer-last-report.json', 'transfer-history.json', 'transfer-audit.json'])
+def test_final_persistence_failure_remains_reconcilable(manual_cleanup, monkeypatch, failed_file):
+    from pathlib import Path
+
+    server, source, target, ident, start, post = manual_cleanup
+    start()
+    previous = (server.DATA / 'transfer-last-report.json').read_bytes()
+    completed = dict(server.state.transfer_report)
+    executions = []
+
+    def finish(**kwargs):
+        executions.append(ident)
+        kwargs['checkpoint'](completed)
+        kwargs['on_report'](completed)
+        return dict(completed)
+
+    replace = Path.replace
+
+    def unavailable(path, destination):
+        if Path(destination).name == failed_file:
+            raise OSError('mock disk full')
+        return replace(path, destination)
+
+    monkeypatch.setattr(transfer, 'execute_transfer', finish)
+    monkeypatch.setattr(Path, 'replace', unavailable)
+    assert post('execute', hashes=[ident], switch_mode='pause_source').status_code == 200
+    for _ in range(200):
+        if server.state.job['status'] != 'running':
+            break
+        time.sleep(.01)
+
+    report = server.state.transfer_report
+    assert server.state.job['status'] == 'error'
+    assert report['state'] == 'pending_review' and report['interrupted']
+    assert report['summary']['ok'] == 1 and report['recovery_errors']
+    assert executions == [ident] and len(target.added) == 1 and source.paused == [ident]
+    assert not source.deleted and not target.deleted and server.state.transfer_cancel is None
+    item, = post('reconcile', report_id=report['report_id']).json()['items']
+    assert item['source_ready'] and item['target_ready'] and not item['safe_actions']
+    assert post('cleanup-source', report_id=report['report_id'], hashes=[ident]).status_code == 409
+    restored = server.State().transfer_report
+    assert restored['report_id'] == report['report_id'] and restored['state'] == 'pending_review'
+    assert restored['summary']['ok'] == 1 and restored['recovery_errors']
+    assert not list(server.DATA.glob('transfer-*.tmp'))
+    if failed_file == 'transfer-last-report.json':
+        assert (server.DATA / failed_file).read_bytes() == previous
+    history_ids = [entry['report_id'] for entry in server.state.transfer_history]
+    assert len(history_ids) == len(set(history_ids))
 
 
 def test_transfer_partial_history_persisted_on_crash(tmp_path, monkeypatch):
@@ -918,7 +1054,7 @@ def test_transfer_preview_last_activity_and_skip_dead():
         {'hash': h_ok, 'name': 'Alive.Movie', 'size': 1000, 'progress': 1.0, 'state': 'uploading', 'save_path': '/dl', 'last_activity': 1700000100},
         {'hash': h_dead_task, 'name': 'Dead.Unregistered', 'size': 2000, 'progress': 1.0, 'state': 'stalledUP', 'save_path': '/dl', 'completion_on': 1700000200},
         {'hash': h_dead_torrent, 'name': 'Dead.Banned', 'size': 3000, 'progress': 1.0, 'state': 'stalledUP', 'save_path': '/dl', 'added_on': 1700000300},
-        {'hash': h_fallback_ts, 'name': 'NoTs.Movie', 'size': 4000, 'progress': 1.0, 'state': 'uploading', 'save_path': '/dl'},
+        {'hash': h_fallback_ts, 'name': 'NoTs.Movie', 'size': 4000, 'progress': 1.0, 'state': 'uploading', 'save_path': '/dl', 'added_on': 0},
     ]
     data_view = {
         'tasks': [

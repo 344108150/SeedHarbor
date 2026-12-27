@@ -17,7 +17,7 @@ function transferPage(endpoints = {}) {
                     'preview-tbody', 'select-ready', 'clear-select', 'selection-info',
                     'select-all', 'preview-pages', 'report-pages', 'report-search', 'report-filter',
                     'report-count', 'path-rules', 'switch-mode', 'strategy-info',
-                    'retry', 'cleanup-source-btn', 'cleanup-failed-btn',
+                    'retry', 'reconcile-btn', 'cleanup-source-btn', 'cleanup-failed-btn',
                     'report-box', 'report-summary', 'report-tbody', 'progress-text', 'cancel-btn']) {
     nodes['#transfer-' + id] = {
       children: [],
@@ -44,6 +44,13 @@ function transferPage(endpoints = {}) {
       addEventListener(name, fn) { this[name] = fn; },
     };
   }
+  const dialog = {
+    open: false,
+    addEventListener(event, fn) { if (event === 'close') this.closeListener = fn; },
+    close() { this.open = false; const close = this.closeListener; this.closeListener = null; close?.(); },
+    querySelector(key) { return this[key] ??= {}; },
+  };
+  nodes['#dialog'] = dialog;
   const document = {
     createElement: () => ({ addEventListener(name, fn) { this[name] = fn; } }),
     querySelector: key => nodes[key] || null,
@@ -53,7 +60,8 @@ function transferPage(endpoints = {}) {
   const api = async (url, args) => {
     requests.push({ url, args });
     if (url === 'transfer/endpoints') return endpoints;
-    if (url === 'transfer/cleanup-failed') return { removed: args.hashes.length };
+    if (url.startsWith('transfer/cleanup-')) return { removed: args.hashes.length, removed_hashes: args.hashes };
+    if (url === 'transfer/reconcile') return endpoints.reconciliation;
     if (url === 'job') return { kind: 'transfer', status: 'running', done: 3, total: 7, ...endpoints.job };
     if (url === 'transfer/preview') return new Promise(resolve => previews.push(resolve));
     if (url === 'transfer/execute') {
@@ -64,12 +72,13 @@ function transferPage(endpoints = {}) {
   const source = fs.readFileSync(path.join(__dirname, '../qbclean/static/transfer-notify.js'), 'utf8');
   vm.runInNewContext(source, {
     document, window, api, PAGE_SIZE: 75,
+    modal(title, html) { dialog.title = title; dialog.innerHTML = html; dialog.open = true; },
     setInterval(fn) { return timers.push(fn); },
     clearInterval() {},
     setTimeout(fn, ms) { if (ms === 300) return pathTimers.push(fn); },
     clearTimeout(id) { if (id) pathTimers[id - 1] = null; },
   });
-  return { previews, submissions, timers, requests, rules, pathTimers, enter: window.onEnterTransferPage,
+  return { previews, submissions, timers, requests, rules, pathTimers, dialog, enter: window.onEnterTransferPage,
            node: id => nodes['#transfer-' + id] };
 }
 
@@ -87,7 +96,8 @@ test('recovery selects only pending source tasks still eligible after a live pre
   const route = { source_id: 'qb', target_id: 'transmission' };
   const { enter, previews, submissions, node } = transferPage({
     sources: [{}], targets: [{}],
-    last_report: { ...route, interrupted: true, pending_source_hashes: ['pending', 'both', 'missing'] },
+    last_report: { ...route, schema_version: 1, report_id: 'recovery', state: 'pending_review',
+      interrupted: true, pending_source_hashes: ['pending', 'both', 'missing'] },
   });
   const loading = enter();
   await new Promise(resolve => setImmediate(resolve));
@@ -123,7 +133,8 @@ test('cancelling a transfer invalidates previous selections and waits for a fres
 
   endpoints.running = false;
   endpoints.job = { status: 'cancelled' };
-  endpoints.last_report = { ...route, cancelled: true, pending_source_hashes: ['both', 'retry'] };
+  endpoints.last_report = { ...route, schema_version: 1, report_id: 'cancelled', state: 'pending_review',
+    cancelled: true, pending_source_hashes: ['both', 'retry'] };
   await timers[0]();
   assert.equal(node('retry').classList.hidden, true);
   assert.equal(node('execute-btn').disabled, true);
@@ -241,8 +252,9 @@ test('report search and failure filters include results beyond row 200', async (
   const items = Array.from({ length: 230 }, (_, i) => ({ name: 'film' + i, hash: String(i), status: 'ok' }));
   items[222].status = 'error';
   items[229].status = 'verify_failed';
-  const { node, enter, requests } = transferPage({
-    last_report: { started_at: 1, report_id: 'test-report', items, failed_tr_hashes: ['222', '229'], paused_source_hashes: ['1'] },
+  const { node, enter, requests, dialog } = transferPage({
+    last_report: { started_at: 1, schema_version: 1, state: 'failed', report_id: 'test-report', items,
+      failed_tr_hashes: ['222', '229'], paused_source_hashes: ['1'] },
   });
   await enter();
   for (let n = 0; n < 3; n++) step(node('report-pages'), 1);
@@ -257,18 +269,90 @@ test('report search and failure filters include results beyond row 200', async (
   assert.match(body.children[0].innerHTML, /film229/);
   assert.equal(node('cleanup-source-btn').classList.hidden, true);
   const cleanup = node('cleanup-failed-btn');
-  await cleanup.click({ currentTarget: cleanup });
+  const pending = cleanup.click({ currentTarget: cleanup });
+  assert.equal(dialog.open, true);
+  assert.match(dialog.innerHTML, /film229/);
+  assert.doesNotMatch(dialog.innerHTML, /film222/);
+  assert.equal(requests.some(request => request.url.startsWith('transfer/cleanup-')), false);
+  dialog.querySelector('#transfer-review-confirm').onclick();
+  await pending;
   assert.equal(requests.at(-1).url, 'transfer/cleanup-failed');
   assert.equal(requests.at(-1).args.report_id, 'test-report');
   assert.deepEqual([...requests.at(-1).args.hashes], ['229']);
 });
 
 test('legacy reports are read-only and cancelled imports show the unverified target', async () => {
-  const { node, enter } = transferPage({last_report: { started_at: 1, cancelled: true,
+  const { node, enter } = transferPage({last_report: { started_at: 1, report_id: 'legacy', cancelled: true,
     items: [{ hash: 'a', name: 'demo', status: 'pending' }], pending_target_hashes: ['a'],
     failed_tr_hashes: ['a'], paused_source_hashes: ['a'] }});
   await enter();
   assert.match(node('report-summary').innerHTML, /目标任务待核对 1/);
   assert.equal(node('cleanup-failed-btn').classList.hidden, true);
   assert.equal(node('cleanup-source-btn').classList.hidden, true);
+  assert.equal(node('reconcile-btn').classList.hidden, true);
+  assert.equal(node('retry').classList.hidden, true);
+});
+
+test('live reconciliation refreshes an existing report row and makes no cleanup request', async () => {
+  const hash = 'a'.repeat(40);
+  const endpoints = {
+    last_report: { schema_version: 1, report_id: 'live', state: 'done', paused_source_hashes: [hash],
+      items: [{ hash, name: 'Demo', status: 'ok', message: 'completed' }] },
+    reconciliation: { report_id: 'live', items: [{ hash, source_present: true, source_owned: true,
+      source_ready: true, target_present: true, target_owned: true, target_ready: true,
+      safe_actions: ['cleanup_source'], recommendation: 'review first' }] },
+  };
+  const { node, enter, requests } = transferPage(endpoints);
+  await enter();
+  const row = node('report-tbody').children[0];
+  const button = node('reconcile-btn');
+  await button.click({ currentTarget: button });
+  assert.equal(node('report-tbody').children[0], row);
+  assert.match(row.innerHTML, /qB：完整、已暂停；TR：完整、在做种/);
+  endpoints.reconciliation.items[0] = { ...endpoints.reconciliation.items[0], target_owned: false,
+    target_ready: false, safe_actions: [], recommendation: '<manual review>' };
+  await button.click({ currentTarget: button });
+  assert.match(row.innerHTML, /TR：存在，归属未确认/);
+  assert.match(row.innerHTML, /&lt;manual review&gt;/);
+  assert.doesNotMatch(row.innerHTML, /TR：完整、在做种/);
+  assert.equal(requests.some(request => request.url.startsWith('transfer/cleanup-')), false);
+});
+
+test('late reconciliation cannot replace the report for a newer transfer', async () => {
+  let resolve;
+  const hash = 'a'.repeat(40);
+  const endpoints = { last_report: { schema_version: 1, report_id: 'old', state: 'pending_review',
+    paused_source_hashes: [hash], items: [{ hash, name: 'old', status: 'pending' }] },
+    reconciliation: new Promise(done => { resolve = done; }) };
+  const { node, enter } = transferPage(endpoints);
+  await enter();
+  const button = node('reconcile-btn');
+  const pending = button.click({ currentTarget: button });
+  endpoints.last_report = { ...endpoints.last_report, report_id: 'new',
+    items: [{ hash, name: 'new', status: 'pending' }] };
+  await enter();
+  resolve({ report_id: 'old', items: [{ hash, recommendation: 'stale response' }] });
+  await pending;
+  assert.match(node('report-tbody').children[0].innerHTML, /new/);
+  assert.doesNotMatch(node('report-tbody').children[0].innerHTML, /stale response/);
+  assert.equal(endpoints.last_report.reconciliation, undefined);
+});
+
+test('cancelling the concrete cleanup list sends no removal request', async () => {
+  const hash = 'a'.repeat(40);
+  const { node, enter, requests, dialog } = transferPage({ last_report: {
+    schema_version: 1, report_id: 'cancel-review', state: 'done', paused_source_hashes: [hash],
+    items: [{ hash, name: '<Demo>', status: 'ok' }],
+  } });
+  await enter();
+  const button = node('cleanup-source-btn');
+  const pending = button.click({ currentTarget: button });
+  assert.equal(dialog.open, true);
+  assert.match(dialog.innerHTML, /&lt;Demo&gt;/);
+  assert.ok(dialog.innerHTML.includes(hash));
+  dialog.querySelector('#transfer-review-cancel').onclick();
+  await pending;
+  assert.equal(dialog.open, false);
+  assert.equal(button.disabled, false);
+  assert.equal(requests.some(request => request.url.startsWith('transfer/cleanup-')), false);
 });

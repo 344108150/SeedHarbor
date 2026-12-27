@@ -508,6 +508,7 @@
         <h3>最近一次转种结果</h3>
         <div class="actions">
           <button id="transfer-retry" type="button" class="button small hidden">勾选可重试任务</button>
+          <button id="transfer-reconcile-btn" type="button" class="button small hidden">只读核对两端状态</button>
           <button id="transfer-cleanup-source-btn" type="button" class="button small hidden">一键移除 qB 已停旧任务</button>
           <button id="transfer-cleanup-failed-btn" type="button" class="button small hidden">一键清理 TR 失败任务</button>
         </div>
@@ -527,7 +528,7 @@
       </div>
       <div class="table-scroll transfer-table-scroll">
         <table class="transfer-table">
-          <thead><tr><th>结果</th><th>任务名称</th><th>说明</th></tr></thead>
+          <thead><tr><th>报告结果</th><th>任务名称</th><th>说明 / 两端实时核对</th></tr></thead>
           <tbody id="transfer-report-tbody"></tbody>
         </table>
       </div>

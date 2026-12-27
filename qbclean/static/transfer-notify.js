@@ -14,6 +14,7 @@
   let previewPage = 1;
   let reportPage = 1;
   let reportItems = [];
+  let reconciliation = new Map();
   let retryableHashes = new Set();
   let reportStart;
   const cleanedFailed = new Set();
@@ -441,8 +442,9 @@
       if (!row) {
         row = document.createElement('tr');
         row.transferItem = item;
-        row.innerHTML = cells(item);
       }
+      const html = cells(item);
+      if (row.innerHTML !== html) row.innerHTML = html;
       const atIndex = tbody.children[index];
       if (atIndex !== row) tbody.insertBefore(row, atIndex || null);
     });
@@ -573,7 +575,10 @@
     const pendingTarget = report.pending_target_hashes || [];
     const recovery = report.recovery_errors || [];
     const pausedBefore = new Set(report.originally_paused_hashes || []);
+    const stateLabel = { running: '执行中', done: '已完成', cancelled: '已取消', pending_review: '待核对', failed: '未完成' }[report.state];
     summaryEl.innerHTML = `
+      ${stateLabel ? `<span class="transfer-pill tone-muted">${stateLabel}</span>` : ''}
+      ${report.schema_version !== 1 ? '<span class="transfer-pill tone-muted">旧报告 · 只读</span>' : ''}
       <span class="transfer-pill tone-ok">成功 ${s.ok || 0}</span>
       <span class="transfer-pill tone-muted">跳过 ${s.skip || 0}</span>
       <span class="transfer-pill tone-danger">校验未通过 ${s.verify_failed || 0}</span>
@@ -601,15 +606,22 @@
                message: `${original} · ${status}` };
     });
     retryableHashes = new Set(pending.filter(hash => tasks.get(hash)?.status === 'ready'));
-    if (reportStart !== report.started_at) {
-      reportStart = report.started_at;
+    const reportKey = report.report_id || report.started_at;
+    if (reportStart !== reportKey) {
+      reportStart = reportKey;
       cleanedFailed.clear();
       cleanedSource.clear();
       reportPage = 1;
       document.querySelector('#transfer-report-filter').value = 'all';
       document.querySelector('#transfer-report-search').value = '';
     }
-    reportItems = outstanding.concat(report.items || []);
+    const rows = new Map((report.items || []).map(item => [item.hash, item]));
+    for (const item of outstanding) rows.set(item.hash, item);
+    for (const hash of reviewHashes(report)) {
+      if (!rows.has(hash)) rows.set(hash, { hash, name: hash, status: 'pending', message: '请核对两端状态' });
+    }
+    reportItems = [...rows.values()];
+    reconciliation = new Map((report.reconciliation?.items || []).map(item => [item.hash, item]));
     const zeroHint = document.querySelector('#transfer-zero-hint');
     if (zeroHint) {
       const zeroItems = reportItems.filter(i => i.status === 'verify_failed' && Number(i.percent_done) < 0.001);
@@ -629,16 +641,32 @@
     renderReportRows();
   }
 
+  function reviewHashes(report) {
+    return [...new Set(['pending_source_hashes', 'pending_target_hashes', 'pending_tr_hashes', 'failed_tr_hashes',
+      'paused_source_hashes', 'removing_hashes'].flatMap(field => report[field] || []))];
+  }
+
   function updateReportActions(matches) {
     const report = transferEndpoints.last_report;
     const hashes = new Set(matches.map(item => item.hash));
     const failed = (report.failed_tr_hashes || []).filter(hash => hashes.has(hash) && !cleanedFailed.has(hash));
     const paused = (report.paused_source_hashes || []).filter(hash => hashes.has(hash) && !cleanedSource.has(hash));
-    const canCleanup = Boolean(report.report_id);
+    const canReconcile = Boolean(report.report_id && report.schema_version === 1 && report.state !== 'running');
+    const canCleanup = canReconcile && !report.interrupted;
+    const review = reviewHashes(report).filter(hash => !cleanedFailed.has(hash) && !cleanedSource.has(hash));
     const clean = document.querySelector('#transfer-cleanup-failed-btn');
     const source = document.querySelector('#transfer-cleanup-source-btn');
+    const reconcile = document.querySelector('#transfer-reconcile-btn');
+    if (reconcile) {
+      reconcile.classList.toggle('hidden', !canReconcile || !review.length);
+      reconcile.dataset.reportId = report.report_id || '';
+      reconcile.dataset.sourceId = report.source_id || 'qb';
+      reconcile.dataset.targetId = report.target_id || 'transmission';
+      reconcile.dataset.hashes = JSON.stringify(review);
+    }
     clean.classList.toggle('hidden', !canCleanup || !failed.length);
     clean.dataset.reportId = report.report_id || '';
+    clean.dataset.sourceId = report.source_id || 'qb';
     clean.dataset.targetId = report.target_id || 'transmission';
     clean.dataset.hashes = JSON.stringify(failed);
     clean.textContent = `移除 TR 失败任务 (${failed.length} 项，保留文件)`;
@@ -649,7 +677,7 @@
     source.dataset.hashes = JSON.stringify(paused);
     source.textContent = `移除 qB 已停任务 (${paused.length} 项，保留文件)`;
     const retry = document.querySelector('#transfer-retry');
-    const retryable = [...retryableHashes].filter(hash => hashes.has(hash));
+    const retryable = canReconcile ? [...retryableHashes].filter(hash => hashes.has(hash)) : [];
     retry.classList.toggle('hidden', !retryable.length);
     retry.textContent = `仅勾选可重试任务 (${retryable.length})`;
     retry.onclick = () => {
@@ -657,6 +685,34 @@
       pruneSelectedToCurrentFilters();
       syncSelection();
     };
+  }
+
+  function liveDetails(item) {
+    if (!item) return '';
+    const source = !item.source_present ? '不存在' : !item.source_owned ? '存在，归属未确认' : item.source_ready ? '完整、已暂停' : '存在，未满足移除条件';
+    const target = !item.target_present ? '不存在' : !item.target_owned ? '存在，归属未确认' : item.target_ready ? '完整、在做种' : item.target_failed ? '暂停，未通过校验' : '存在，未确认做种';
+    return `<div>qB：${source}；TR：${target}</div><div>${_esc(item.recommendation)}</div>`;
+  }
+
+  function confirmTransferCleanup(client, hashes) {
+    const selected = new Set(hashes);
+    const tasks = reportItems.filter(item => selected.has(item.hash));
+    return new Promise(resolve => {
+      const dialog = document.querySelector('#dialog');
+      modal(`从 ${client} 移除 ${tasks.length} 个任务`, `
+        <p>请确认下列任务。操作仅移除任务记录，保留物理文件。</p>
+        <div class="table-scroll transfer-table-scroll"><table class="transfer-table">
+          <thead><tr><th>任务名称</th><th>哈希</th></tr></thead>
+          <tbody>${tasks.map(item => `<tr><td>${_esc(item.name)}</td><td><code>${_esc(item.hash)}</code></td></tr>`).join('')}</tbody>
+        </table></div>
+        <div class="actions">
+          <button type="button" class="button secondary" id="transfer-review-cancel">取消</button>
+          <button type="button" class="button danger" id="transfer-review-confirm">确认移除任务</button>
+        </div>`);
+      dialog.addEventListener('close', () => resolve(false), { once: true });
+      dialog.querySelector('#transfer-review-cancel').onclick = () => dialog.close();
+      dialog.querySelector('#transfer-review-confirm').onclick = () => { resolve(true); dialog.close(); };
+    });
   }
 
   function renderReportRows() {
@@ -677,7 +733,7 @@
     reconcileRows(document.querySelector('#transfer-report-tbody'), rows, item => `
       <td><span class="transfer-pill ${toneMap[item.status] || 'tone-muted'}">${_esc(textMap[item.status] || item.status)}</span></td>
       <td class="transfer-name-cell"><div class="transfer-name" title="${_esc(item.name)}">${_esc(item.name)}</div></td>
-      <td class="muted">${_esc(item.message || '')}</td>
+      <td class="muted">${_esc(item.message || '')}${liveDetails(reconciliation.get(item.hash))}</td>
     `, 3, '没有匹配的结果');
     document.querySelector('.transfer-table-scroll')?.scrollTo(0, 0);
   }
@@ -815,8 +871,8 @@
           runTransferPreview();
           if (job.status === 'error') {
             _toast(job.message || '转种迁移出错', true);
-          } else if (ep.last_report?.recovery_errors?.length || ep.last_report?.pending_tr_hashes?.length) {
-            _toast('Transmission 恢复未确认，请查看转种报告', true);
+          } else if (ep.last_report?.needs_review) {
+            _toast('两端状态待核对，请查看转种报告', true);
           } else if (job.status === 'cancelled') {
             _toast(ep.last_report?.pending_source_hashes?.length ? '转种已中断，请核对源任务' : '转种已中断（已完成部分已保留）');
           } else {
@@ -1090,23 +1146,49 @@
       let hashes = [];
       try { hashes = JSON.parse(btn.dataset.hashes || '[]'); } catch { hashes = []; }
       if (!hashes.length) return;
+      const request = { report_id: btn.dataset.reportId, source_id: btn.dataset.sourceId,
+        target_id: btn.dataset.targetId, hashes };
+      const started = reportStart;
       btn.disabled = true;
       try {
-        const started = reportStart;
-        const res = await api('transfer/cleanup-failed', {
-          report_id: btn.dataset.reportId || '',
-          source_id: btn.dataset.sourceId || 'qb',
-          target_id: btn.dataset.targetId || 'transmission',
-          hashes,
-        });
+        if (!await confirmTransferCleanup('Transmission', hashes) || started !== reportStart) return;
+        const res = await api('transfer/cleanup-failed', request);
         _toast(`已从 Transmission 移除 ${res.removed || 0} 个失败任务（硬盘文件已保留）`);
         if (started === reportStart) {
-          hashes.forEach(hash => cleanedFailed.add(hash));
-          renderReportRows();
+          (res.removed_hashes || []).forEach(hash => cleanedFailed.add(hash));
+          delete transferEndpoints.last_report.reconciliation;
+          renderTransferReport(transferEndpoints.last_report, transferPreview);
           if (transferPreview) runTransferPreview();
         }
       } catch (err) {
         _toast(err.message || '清理失败任务出错', true);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    document.querySelector('#transfer-reconcile-btn')?.addEventListener('click', async e => {
+      const btn = e.currentTarget;
+      let hashes = [];
+      try { hashes = JSON.parse(btn.dataset.hashes || '[]'); } catch { hashes = []; }
+      if (!hashes.length) return;
+      btn.disabled = true;
+      const reportId = btn.dataset.reportId || '';
+      try {
+        const res = await api('transfer/reconcile', {
+          report_id: reportId,
+          source_id: btn.dataset.sourceId || 'qb',
+          target_id: btn.dataset.targetId || 'transmission',
+          hashes,
+        });
+        if (res.report_id !== reportId || transferEndpoints.last_report?.report_id !== reportId) return;
+        const safe = (res.items || []).filter(item => (item.safe_actions || []).length).length;
+        const uncertain = (res.items || []).length - safe;
+        _toast(`实时核对完成：${safe} 项满足安全操作条件，${uncertain} 项仍需人工核对`);
+        transferEndpoints.last_report.reconciliation = res;
+        renderTransferReport(transferEndpoints.last_report, transferPreview);
+      } catch (err) {
+        _toast(err.message || '实时核对失败', true);
       } finally {
         btn.disabled = false;
       }
@@ -1132,29 +1214,18 @@
       let hashes = [];
       try { hashes = JSON.parse(btn.dataset.hashes || '[]'); } catch { hashes = []; }
       if (!hashes.length) return;
-      const ok = typeof quiConfirm === 'function'
-        ? await quiConfirm({
-            title: '移除已迁移的旧任务',
-            message: `确认从源 qBittorrent 移除这 ${hashes.length} 个已迁移并暂停的旧任务吗？`,
-            note: '仅移除下载器任务记录，绝不删除硬盘上的物理文件。',
-            confirmText: '确认移除',
-            danger: true,
-          })
-        : window.confirm(`确认从源 qBittorrent 移除这 ${hashes.length} 个已迁移并暂停的旧任务吗？（仅移除任务，绝不删除硬盘文件）`);
-      if (!ok) return;
+      const request = { report_id: btn.dataset.reportId, source_id: btn.dataset.sourceId,
+        target_id: btn.dataset.targetId, hashes };
+      const started = reportStart;
       btn.disabled = true;
       try {
-        const started = reportStart;
-        const res = await api('transfer/cleanup-source', {
-          report_id: btn.dataset.reportId || '',
-          source_id: btn.dataset.sourceId || 'qb',
-          target_id: btn.dataset.targetId || 'transmission',
-          hashes,
-        });
+        if (!await confirmTransferCleanup('qBittorrent', hashes) || started !== reportStart) return;
+        const res = await api('transfer/cleanup-source', request);
         _toast(`已从 qBittorrent 移除 ${res.removed || 0} 个旧任务（硬盘文件已保留）`);
         if (started === reportStart) {
-          hashes.forEach(hash => cleanedSource.add(hash));
-          renderReportRows();
+          (res.removed_hashes || []).forEach(hash => cleanedSource.add(hash));
+          delete transferEndpoints.last_report.reconciliation;
+          renderTransferReport(transferEndpoints.last_report, transferPreview);
           if (transferPreview) runTransferPreview();
         }
       } catch (err) {

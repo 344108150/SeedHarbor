@@ -404,6 +404,10 @@ class TransferCleanupSourceRequest(TransferCleanupRequest):
     pass
 
 
+class TransferReconcileRequest(TransferCleanupRequest):
+    pass
+
+
 class TransferResetLedgerRequest(BaseModel):
     source_id: str = Field(default='qb', max_length=40)
     target_id: str = Field(default='transmission', max_length=40)
