@@ -95,15 +95,16 @@ class _FakeTR:
         self._polls = {}
         self.loaded = set()
         self.paths = {}
+        self.ids = {}
 
     def login(self):
         return '4.0.5'
 
     def torrent_rows(self, fields, hashes=None):
         if hashes is not None:
-            return [dict(id=12, hash_string=raw, percent_done=1.0 if raw in self.started else 0,
-                         left_until_done=0, status=6 if raw in self.started else 0, error=0, added_date=123,
-                         download_dir=self.paths.get(raw, ''))
+            return [dict({'percent_done': 1.0, 'left_until_done': 0, 'error': 0, **self.outcomes.get(raw, {})},
+                         id=self.ids[raw], hash_string=raw, status=6 if raw in self.started else 0,
+                         added_date=123, download_dir=self.paths.get(raw, ''))
                     for raw in map(TransmissionClient.raw_hash, hashes) if raw in self.loaded - set(self.deleted)]
         return [{'hash_string': raw, 'name': raw, 'download_dir': '/data'}
                 for raw in (self.existing | self.loaded) - set(self.deleted)]
@@ -111,16 +112,18 @@ class _FakeTR:
     def add_torrents(self, *, urls=(), files=(), save_path='', tags=(), paused=False):
         self.added.append({'files': files, 'save_path': save_path, 'tags': list(tags), 'paused': paused})
         added = [name.removesuffix('.torrent') for name, data in files]
+        for raw in added:
+            self.ids[raw] = 12 + len(self.ids)
         self.loaded.update(added)
         self.paths.update(dict.fromkeys(added, save_path))
-        return {'added': len(files), 'added_hashes': added, 'added_ids': dict.fromkeys(added, 12)}
+        return {'added': len(files), 'added_hashes': added, 'added_ids': {raw: self.ids[raw] for raw in added}}
 
     def add_trackers(self, hashes, urls):
-        raw = [TransmissionClient.raw_hash(h) for h in hashes]
+        raw = [raw for ident in hashes for raw, task_id in self.ids.items() if task_id == ident]
         self.added_trackers.append((raw, list(urls)))
 
     def verify_torrents(self, hashes):
-        self.verified.extend(TransmissionClient.raw_hash(h) for h in hashes)
+        self.verified.extend(raw for ident in hashes for raw, task_id in self.ids.items() if task_id == ident)
 
     def torrent_verify_states(self, hashes):
         out = {}
@@ -131,15 +134,15 @@ class _FakeTR:
                 out[h] = {'hash_string': h, 'status': transfer.TR_STATUS_CHECK, 'percent_done': 0.5, 'recheck_progress': 0.5, 'error': 0, 'error_string': ''}
             else:
                 outcome = self.outcomes.get(h, {'percent_done': 1.0, 'error': 0, 'error_string': ''})
-                out[h] = {'id': 12, 'hash_string': h, 'status': transfer.TR_STATUS_STOPPED, 'recheck_progress': 1.0,
+                out[h] = {'id': self.ids[h], 'hash_string': h, 'status': transfer.TR_STATUS_STOPPED, 'recheck_progress': 1.0,
                           'left_until_done': 0, 'added_date': 123, 'download_dir': self.paths.get(h, ''), **outcome}
         return out
 
     def start_torrents(self, hashes):
-        self.started.extend(TransmissionClient.raw_hash(h) for h in hashes)
+        self.started.extend(raw for ident in hashes for raw, task_id in self.ids.items() if task_id == ident)
 
     def delete_tasks(self, hashes):
-        self.deleted.extend(TransmissionClient.raw_hash(h) for h in hashes)
+        self.deleted.extend(raw for raw in self.loaded if self.ids[raw] in hashes or 'tr:' + raw in hashes)
 
     def close(self):
         pass
@@ -423,12 +426,11 @@ def test_transfer_strict_per_item_stop_grace(monkeypatch):
                 if self._polls[h] < done_poll:
                     out[h] = {'hash_string': h, 'status': transfer.TR_STATUS_CHECK, 'percent_done': 0.5, 'recheck_progress': 0.5, 'error': 0, 'error_string': ''}
                 else:
-                    out[h] = {'id': 12, 'hash_string': h, 'status': transfer.TR_STATUS_STOPPED, 'recheck_progress': 1.0, 'percent_done': 1.0, 'left_until_done': 0, 'error': 0, 'error_string': '', 'added_date': 123, 'download_dir': self.paths[h]}
+                    out[h] = {'id': self.ids[h], 'hash_string': h, 'status': transfer.TR_STATUS_STOPPED, 'recheck_progress': 1.0, 'percent_done': 1.0, 'left_until_done': 0, 'error': 0, 'error_string': '', 'added_date': 123, 'download_dir': self.paths[h]}
             return out
 
         def start_torrents(self, hashes):
-            raw = [TransmissionClient.raw_hash(h) for h in hashes]
-            events.append(('start', raw, round(clock['t'], 2)))
+            events.append(('start', [raw for raw, ident in self.ids.items() if ident in hashes], round(clock['t'], 2)))
             super().start_torrents(hashes)
 
     report = transfer.execute_transfer(
@@ -493,7 +495,7 @@ def test_transfer_batched_delete_and_start_with_fallback():
     )
     assert rep1['summary']['ok'] == 2
     assert delete_calls == [[h1, h2]]
-    assert start_calls == [['tr:' + h1, 'tr:' + h2]]
+    assert start_calls == [[12, 13]]
 
     # 2b. pause_source happy path: 0 delete_tasks calls + 1 batched start_torrents call
     delete_calls.clear()
@@ -510,7 +512,7 @@ def test_transfer_batched_delete_and_start_with_fallback():
     )
     assert rep2['summary']['ok'] == 2
     assert delete_calls == []
-    assert start_calls == [['tr:' + h1, 'tr:' + h2]]
+    assert start_calls == [[12, 13]]
     assert rep2['paused_source_hashes'] == [h1, h2]
 
     # 2c. delete_source partial failure: batch qb.delete_tasks fails -> per-item fallback isolates h2
@@ -539,7 +541,7 @@ def test_transfer_batched_delete_and_start_with_fallback():
     assert rep3['summary']['ok'] == 1
     assert rep3['summary']['error'] == 1
     assert delete_calls == [[h1, h2], [h1], [h2]]
-    assert start_calls == [['tr:' + h1, 'tr:' + h2]]
+    assert start_calls == [[12, 13]]
     assert rep3['pending_source_hashes'] == [h2]
 
 
@@ -696,6 +698,57 @@ def test_duplicate_add_never_claims_existing_target(handover):
     assert not report['summary']['ok']
 
 
+@pytest.mark.parametrize('stage', ['timeout', 'target_id_changed', 'source_replaced'])
+def test_transfer_rejects_replacement_before_write(handover, stage):
+    run, source, target, _, ident, _ = handover
+    if stage == 'timeout':
+        target.torrent_verify_states = lambda hashes: {ident: dict(
+            id=13, hash_string=ident, status=transfer.TR_STATUS_CHECK, percent_done=.5,
+            left_until_done=10, recheck_progress=.1, error=0, added_date=124, download_dir='/demo')}
+        report = run(stall_timeout=-1)
+        assert report['pending_target_hashes'] == [ident]
+        assert not report['failed_tr_hashes']
+    elif stage == 'target_id_changed':
+        target.outcomes[ident] = dict(percent_done=.5, left_until_done=10)
+        report = run()
+        rows = target.torrent_rows
+        target.torrent_rows = lambda *args: [dict(row, id=13) for row in rows(*args)]
+        removed = transfer.cleanup_failed_tr(connection=source.conn, report=report, hashes=[ident],
+                                              tr_factory=lambda conn: target)
+        assert not removed and not target.deleted
+    else:
+        states = target.torrent_verify_states
+
+        def replace_source(hashes):
+            source._tasks[0]['added_on'] += 1
+            return states(hashes)
+
+        target.torrent_verify_states = replace_source
+        report = run(switch_mode='pause_source')
+        assert not report['summary']['ok'] and not target.started
+        assert report['pending_target_hashes'] == [ident]
+    assert not source.paused and not source.deleted
+
+
+@pytest.mark.parametrize('changed', ['target', 'source'])
+def test_transfer_checks_both_tasks_again_after_pausing(handover, changed):
+    run, source, target, _, ident, _ = handover
+    pause = source.pause_tasks
+
+    def change_after_pause(hashes):
+        pause(hashes)
+        if changed == 'target':
+            target.ids[ident] += 1
+        else:
+            source._tasks[0]['state'] = 'uploading'
+
+    source.pause_tasks = change_after_pause
+    target.start_torrents = lambda *args: pytest.fail('a changed task must not be started')
+    report = run()
+    assert not source.deleted and not report['summary']['ok']
+    assert report['pending_source_hashes'] == [ident]
+
+
 def test_lost_disable_reply_restores_session(handover):
     run, _, target, *_ = handover
     target.session = {'incomplete_dir_enabled': True}
@@ -755,10 +808,8 @@ def test_handover_before_removal(handover, failure):
         if hashes is None:
             return original(fields)
         assert not source.deleted and 'leftUntilDone' in fields
-        if failure == 'start':
-            assert not target.started
+        if not target.started:
             return original(fields, hashes)
-        assert target.started == [ident]
         observed.append(True)
         if failure == 'missing':
             return []
@@ -913,6 +964,18 @@ def test_reconcile_checks_live_pair_without_writes(manual_cleanup, monkeypatch):
     audit, = server.state.transfer_audit
     assert audit['tasks'] == {ident: 'ok'} and audit['event'] == 'transfer_finished'
     assert 'name' not in audit and 'source_path' not in audit and 'target_path' not in audit
+
+
+def test_report_without_target_id_supports_read_only_reconciliation(manual_cleanup):
+    server, source, _, ident, start, post = manual_cleanup
+    report_id = start()
+    server.state.transfer_report.pop('target_ids')
+    response = post('reconcile', report_id=report_id)
+    assert response.status_code == 200
+    item, = response.json()['items']
+    assert item['target_present'] and not item['target_owned'] and not item['safe_actions']
+    assert post('cleanup-source', hashes=[ident], report_id=report_id).status_code == 409
+    assert not source.deleted
 
 
 def test_restart_loads_active_checkpoint_without_overwriting_last_complete(manual_cleanup, monkeypatch):

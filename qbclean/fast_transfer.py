@@ -33,7 +33,12 @@ from .transfer import (
     STOP_GRACE_SEC,
     _bdecode_at,
     _compute_labels,
+    _handover_rows,
+    _live_sources,
+    _source_owned,
+    _source_paused_owned,
     _target_owned,
+    _valid_task_id,
     convert_path,
     handover_states,
     ledger_key,
@@ -660,6 +665,7 @@ def execute_fast_transfer(
     results = []
     failed_tr_hashes = []
     target_added = {}
+    target_ids = {}
     target_paths = {}
     pending_targets = set()
     qb_by_hash = {}
@@ -713,6 +719,7 @@ def execute_fast_transfer(
             'counts_after': dict(counts_after) if counts_after is not None else None,
             'failed_tr_hashes': list(failed_tr_hashes),
             'target_added': dict(target_added),
+            'target_ids': dict(target_ids),
             'target_paths': dict(target_paths),
             'pending_target_hashes': sorted(pending_targets),
             'paused_source_hashes': list(paused_source_hashes),
@@ -735,7 +742,7 @@ def execute_fast_transfer(
         check_cancel()
         tr = tr_factory(dst_conn)
         qb.login()
-        qb_by_hash = {str(t.get('hash', '')).lower(): t for t in qb.infos() if t.get('hash')}
+        qb_by_hash = _live_sources(qb)
         tr.login()
         tr_existing_rows = tr.torrent_rows(['hashString', 'status'])
         tr_existing = {
@@ -865,19 +872,23 @@ def execute_fast_transfer(
                 sync_category_as_label=sync_category_as_label,
                 extra_label=extra_label,
             )
+            added_date = task.get('added_on')
+            if not _valid_task_id(added_date):
+                added_date = int(time.time())
             resume_bytes = build_tr_resume(
                 torrent_name=ctx['torrent_name'],
                 target_dir=ctx['target_path'],
                 rel_files=ctx.pop('rel_files'),
                 file_mtimes=st.get('mtimes') or [],
                 labels=labels,
-                added_date=int(task.get('added_on') or 0),
+                added_date=added_date,
                 done_date=int(task.get('completion_on') or 0),
                 activity_date=int(task.get('last_activity') or 0),
                 seeding_time=int(task.get('seeding_time') or 0),
                 uploaded=int(task.get('uploaded') or 0),
-                paused=(switch_mode == 'verify_only'),
+                paused=True,
             )
+            target_added[raw_h] = added_date
             return {
                 'hash': raw_h,
                 'torrent_b64': base64.b64encode(ctx.pop('raw_bytes')).decode('ascii'),
@@ -899,6 +910,12 @@ def execute_fast_transfer(
             for i in range(0, len(verified_hashes), 200):
                 check_cancel()
                 batch = verified_hashes[i:i + 200]
+                current = _live_sources(qb)
+                for ident in batch:
+                    row = current.get(ident)
+                    expected = qb_by_hash[ident]
+                    if not _source_owned(row, expected.get('added_on'), expected.get('save_path')) or not source_ready(row):
+                        raise RuntimeError('qB 源任务身份或状态已变化，已停止转种')
                 pending_source.update(batch)
                 originally_paused.update(h for h in batch if qb_by_hash[h].get('state') in ('pausedUP', 'stoppedUP'))
                 save_progress()
@@ -1031,11 +1048,12 @@ def execute_fast_transfer(
             tr_check.login()
             if tr_paused_existing and hasattr(tr_check, 'start_torrents'):
                 for i in range(0, len(tr_paused_existing), 200):
-                    tr_check.start_torrents(tr_paused_existing[i:i + 200])
+                    tr_check.start_torrents(['tr:' + ident for ident in tr_paused_existing[i:i + 200]])
                 tr_resumed_existing = True
             tr_after_rows = tr_check.torrent_rows(HANDOVER_FIELDS)
             tr_after_map = handover_states(tr_check, written_set, initial=tr_after_rows, cancel_event=cancel_event,
-                                           poll_interval=0.4, paused=switch_mode == 'verify_only', allow_tracker_errors=True)
+                                           poll_interval=0.4, paused=True, allow_tracker_errors=True,
+                                           identities={ident: (target_added[ident], target_paths[ident]) for ident in written_set})
         finally:
             tr_check.close()
 
@@ -1048,15 +1066,14 @@ def execute_fast_transfer(
             pending_targets.discard(raw_h)
             row = tr_after_map.get(raw_h)
             pct = float((row or {}).get('percent_done') or 0.0)
-            expected_added = qb_by_hash[raw_h].get('added_on')
-            if not _target_owned(row, expected_added, ctx['target_path']):
+            if not row or not _valid_task_id(row.get('id')):
                 pending_targets.add(raw_h)
                 summary['verify_failed'] += 1
                 continue
-            target_added[raw_h] = expected_added
+            target_ids[raw_h] = row['id']
             # Transmission error codes: 0=OK, 1=TRACKER_WARNING, 2=TRACKER_ERROR, 3=LOCAL_ERROR.
             # Transient tracker warnings/errors right after restart do not mean local files failed.
-            if target_ready(row, paused=switch_mode == 'verify_only', allow_tracker_errors=True):
+            if target_ready(row, paused=True, allow_tracker_errors=True):
                 confirmed_hashes.append(raw_h)
             else:
                 summary['verify_failed'] += 1
@@ -1096,23 +1113,52 @@ def execute_fast_transfer(
             save_ledger(ledger)
             save_progress()
 
-        if switch_mode == 'delete_source' and confirmed_hashes:
+        if switch_mode in ('pause_source', 'delete_source') and confirmed_hashes:
             tr = tr_factory(dst_conn)
             tr.login()
             for i in range(0, len(confirmed_hashes), 200):
                 check_cancel()
-                removing = confirmed_hashes[i:i + 200]
-                progress(i, len(confirmed_hashes), f'正在移除 qB 旧任务（保留文件） {i}/{len(confirmed_hashes)}')
+                batch = confirmed_hashes[i:i + 200]
+                progress(i, len(confirmed_hashes), f'正在核对两端任务并启动 TR {i}/{len(confirmed_hashes)}')
+                pending_targets.update(batch)
                 save_progress()
                 check_cancel()
-                expected_targets = {ident: (target_added.get(ident), verified_map[ident]['target_path']) for ident in removing}
-                completed, failure = remove_sources(qb, tr, removing, qb_by_hash, expected_targets, allow_tracker_errors=True,
-                                                    cancel_event=cancel_event, poll_interval=0.1)
+                expected_targets = {ident: (target_added[ident], target_paths[ident], target_ids[ident]) for ident in batch}
+                observed = _handover_rows(tr.torrent_rows(HANDOVER_FIELDS, ['tr:' + ident for ident in batch]))
+                current = _live_sources(qb)
+                startable = [ident for ident in batch if _source_paused_owned(
+                    current.get(ident), qb_by_hash[ident].get('added_on'), qb_by_hash[ident].get('save_path'))
+                    and _target_owned(observed.get(ident), *expected_targets[ident])
+                    and target_ready(observed[ident], paused=True, allow_tracker_errors=True)]
+                check_cancel()
+                if startable:
+                    try:
+                        tr.start_torrents([target_ids[ident] for ident in startable])
+                    except Exception:
+                        pass  # A lost reply is checked by reading state. Do not resend.
+                observed = handover_states(tr, startable, cancel_event=cancel_event, poll_interval=0.1,
+                                           allow_tracker_errors=True,
+                                           identities={ident: expected_targets[ident] for ident in startable})
+                current = _live_sources(qb)
+                eligible = [ident for ident in startable if target_ready(observed.get(ident), allow_tracker_errors=True)
+                            and _source_paused_owned(current.get(ident), qb_by_hash[ident].get('added_on'),
+                                                     qb_by_hash[ident].get('save_path'))]
+                check_cancel()
+                failure = None
+                if switch_mode == 'delete_source':
+                    removing = eligible
+                    save_progress()
+                    check_cancel()
+                    completed, failure = remove_sources(qb, tr, eligible, qb_by_hash, expected_targets,
+                                                        allow_tracker_errors=True, cancel_event=cancel_event, poll_interval=0.1)
+                else:
+                    completed = eligible
+                pending_targets.difference_update(eligible)
                 removing = [ident for ident in removing if ident not in completed]
                 if completed:
                     record_success(completed)
                 check_cancel()
-                for ident in removing:
+                for ident in (ident for ident in batch if ident not in completed):
                     summary['error'] += 1
                     results.append({'hash': ident, 'name': verified_map[ident]['name'], 'status': 'error',
                                     'message': '未确认 TR 接管或 qB 移除结果，请核对两端任务'})
@@ -1154,7 +1200,7 @@ def execute_fast_transfer(
                     if hasattr(tr_recover, 'start_torrents'):
                         tr_recover.login()
                         for i in range(0, len(tr_paused_existing), 200):
-                            tr_recover.start_torrents(tr_paused_existing[i:i + 200])
+                            tr_recover.start_torrents(['tr:' + ident for ident in tr_paused_existing[i:i + 200]])
                         tr_resumed_existing = True
                 finally:
                     tr_recover.close()

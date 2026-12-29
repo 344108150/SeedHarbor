@@ -258,6 +258,10 @@ class TransmissionClient(TorrentReader):
             raise ValueError('无效的 Transmission 任务标识')
         return ident[3:].lower()
 
+    @classmethod
+    def _rpc_task_id(cls, ident):
+        return ident if type(ident) is int and ident > 0 else cls.raw_hash(ident)
+
     def torrent_rows(self, fields, hashes=None):
         self.login()
         args = {'fields': fields}
@@ -391,21 +395,23 @@ class TransmissionClient(TorrentReader):
     def delete_tasks(self, hashes):
         if not hashes:
             raise ValueError('未指定 Transmission 任务，拒绝移除全部任务')
-        raw = [self.raw_hash(h) for h in hashes]
+        raw = [self._rpc_task_id(h) for h in hashes]
         self.login()
         self.rpc('torrent-remove', {'ids': raw, 'delete-local-data': False})
 
     def verify_torrents(self, hashes):
         if not hashes:
             return
+        ids = [self._rpc_task_id(h) for h in hashes]
         self.login()
-        self.rpc('torrent-verify', {'ids': [self.raw_hash(h) for h in hashes]})
+        self.rpc('torrent-verify', {'ids': ids})
 
     def start_torrents(self, hashes):
         if not hashes:
             return
+        ids = [self._rpc_task_id(h) for h in hashes]
         self.login()
-        self.rpc('torrent-start', {'ids': [self.raw_hash(h) for h in hashes]})
+        self.rpc('torrent-start', {'ids': ids})
 
     def stop_torrents(self, hashes):
         if not hashes:
@@ -508,11 +514,14 @@ class TransmissionClient(TorrentReader):
         return {'updated_tasks': updated_tasks, 'updated_trackers': updated_trackers}
 
     def add_trackers(self, hashes, urls):
+        if not hashes:
+            raise ValueError('未指定 Transmission 任务')
+        ids = [self._rpc_task_id(h) for h in hashes]
         self.login()
         clean = [u.strip() for u in urls if u.strip()]
         if not clean:
             raise ValueError('请填写至少一个 Tracker 地址')
-        self.rpc('torrent-set', {'ids': [self.raw_hash(h) for h in hashes], 'trackerAdd': clean})
+        self.rpc('torrent-set', {'ids': ids, 'trackerAdd': clean})
         return {'updated_tasks': len(hashes), 'updated_trackers': len(hashes) * len(clean)}
 
     def set_location(self, hashes, location, *, move=True, groups=None):

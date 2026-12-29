@@ -45,7 +45,7 @@ def normalize_report(report: dict | None, *, running: bool = False, state: str |
     for field in (*REVIEW_FIELDS, 'originally_paused_hashes', 'recovery_errors', 'items'):
         value = normalized.get(field)
         normalized[field] = list(value) if isinstance(value, (list, tuple, set)) else []
-    for field in ('target_added', 'target_paths', 'source_added', 'source_paths'):
+    for field in ('target_added', 'target_ids', 'target_paths', 'source_added', 'source_paths'):
         value = normalized.get(field)
         normalized[field] = dict(value) if isinstance(value, dict) else {}
     normalized['state'] = state if state in REPORT_STATES else derive_state(normalized, running=running)

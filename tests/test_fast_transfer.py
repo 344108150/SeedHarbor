@@ -1,3 +1,4 @@
+import base64
 from threading import Event
 
 import pytest
@@ -74,6 +75,11 @@ class _FakeTR:
         return [dict({'added_date': 100, 'download_dir': self.state.download_dir}, **row) for row in self.state.rows
                 if hashes is None or 'tr:' + row['hash_string'] in hashes]
 
+    def start_torrents(self, ids):
+        for row in self.state.rows:
+            if row['id'] in ids or 'tr:' + row['hash_string'] in ids:
+                row['status'] = row.get('start_status', 6)
+
     def close(self):
         pass
 
@@ -103,6 +109,16 @@ class _FakeSSH:
             raise RuntimeError('disk full during backup')
         self.injected.extend(bundle)
         return {'backup': tr_config_dir + '/resume.bak.123', 'written': [x['hash'] for x in bundle], 'skipped': []}
+
+    def load_written_rows(self, **overrides):
+        rows = []
+        for rpc_id, item in enumerate(self.injected, 1):
+            resume, _ = transfer._bdecode_at(base64.b64decode(item['resume_b64']), 0)
+            ident = item['hash']
+            rows.append(dict({'id': rpc_id, 'hash_string': ident, 'percent_done': 1, 'left_until_done': 0,
+                              'status': 0 if resume[b'paused'] else 6, 'error': 0, 'added_date': resume[b'added-date'],
+                              'download_dir': resume[b'destination'].decode()}, **overrides.get(ident, {})))
+        self.tr_state.rows = rows
 
     def close(self):
         pass
@@ -167,10 +183,7 @@ def test_fast_transfer_enforces_stat_and_post_restart_rpc_gates():
     def run_cmd_with_load(cmd, *, use_sudo=False, timeout=60):
         res = orig_run_cmd(cmd, use_sudo=use_sudo, timeout=timeout)
         if 'start' in cmd:
-            tr_state.rows = [
-                {'hash_string': h_ok, 'percent_done': 1.0, 'left_until_done': 0, 'error': 0, 'error_string': '', 'status': 6},
-                {'hash_string': h_bad_tr_load, 'percent_done': 0.0, 'error': 0, 'error_string': '', 'status': 0},
-            ]
+            ssh_inst.load_written_rows(**{h_bad_tr_load: dict(percent_done=0, left_until_done=700)})
         return res
     ssh_inst.run_cmd = run_cmd_with_load
 
@@ -233,7 +246,8 @@ def test_fast_handover_gate(mode, status, pct, remaining, error, success, monkey
     def restart(cmd, **kwargs):
         result = original(cmd, **kwargs)
         if 'start' in cmd:
-            state.rows = [dict(hash_string=ident, percent_done=pct, status=status, error=error, left_until_done=remaining)]
+            remote.load_written_rows(**{ident: dict(percent_done=pct, start_status=status, error=error,
+                                                    left_until_done=remaining)})
         return result
 
     remote.run_cmd = restart
@@ -247,6 +261,54 @@ def test_fast_handover_gate(mode, status, pct, remaining, error, success, monkey
     assert report['summary']['ok'] == int(success)
     assert source.deleted == ([ident] if success and mode == 'delete_source' else [])
     assert bool(source.paused) == (mode != 'verify_only')
+
+
+@pytest.mark.parametrize('case', ['source_resumed', 'target_replaced', 'normal'])
+def test_fast_loads_paused_and_starts_only_reviewed_pair(case, monkeypatch):
+    monkeypatch.setattr(fast_transfer.time, 'sleep', lambda seconds: None)
+    ident = 'a' * 40
+    conn = Connection(qb_url='http://qb.invalid', transmission_url='http://tr.invalid')
+    source = _FakeQB(conn, [dict(hash=ident, progress=1, state='uploading', save_path='/demo')],
+                     {ident: _single_file_torrent('Demo', 500)})
+    state = _FakeTRState('/demo')
+    loaded_status, starts = [], []
+
+    class Remote(_FakeSSH):
+        def run_cmd(self, cmd, **kwargs):
+            result = super().run_cmd(cmd, **kwargs)
+            if cmd == 'tr start':
+                resume, _ = transfer._bdecode_at(base64.b64decode(self.injected[0]['resume_b64']), 0)
+                status = 0 if resume[b'paused'] else 6
+                loaded_status.append(status)
+                added = resume[b'added-date'] + int(case == 'target_replaced')
+                state.rows = [dict(id=12, hash_string=ident, percent_done=1, status=status, error=0,
+                                   left_until_done=0, added_date=added,
+                                   download_dir=resume[b'destination'].decode())]
+                if case == 'source_resumed':
+                    source.tasks[0]['state'] = 'uploading'
+            return result
+
+    class Target(_FakeTR):
+        def start_torrents(self, ids):
+            starts.append(list(ids))
+            assert ids == [12]
+            state.rows[0]['status'] = 6
+
+    remote = Remote(state, {ident: dict(ok=True, mtimes=[123])})
+    ledger = {}
+    report = fast_transfer.execute_fast_transfer(
+        connection=conn, source_id='qb', target_id='transmission', hashes=[ident], path_rules=[],
+        tr_config_dir='/stub', tr_stop_cmd='tr stop', tr_start_cmd='tr start', switch_mode='delete_source',
+        sync_tags=False, sync_category_as_label=False, extra_label='', skip_transferred=False,
+        qb_factory=lambda conn: source, tr_factory=lambda conn: Target(state), ssh_factory=lambda conn: remote,
+        ledger=ledger, save_ledger=lambda ledger: None, progress=lambda *args: None, stop_grace_sec=0)
+    assert loaded_status == [0]
+    if case == 'normal':
+        assert starts == [[12]] and source.deleted == [ident] and len(ledger) == 1
+        assert report['summary']['ok'] == 1
+    else:
+        assert not starts and not source.deleted and not ledger
+        assert report['state'] == 'pending_review' and not report['failed_tr_hashes']
 
 
 def test_fast_transfer_closes_source_if_target_init_fails():
@@ -286,8 +348,7 @@ def test_fast_transfer_live_checks_and_recovery(case, monkeypatch):
             if cmd == 'tr stop' and case == 'lost_stop':
                 raise TimeoutError('lost stop')
             if cmd == 'tr start':
-                state.rows = [dict(hash_string=ident, percent_done=1, status=6, error=0, left_until_done=0)
-                              for ident in hashes]
+                self.load_written_rows()
                 if case == 'offline_after_start':
                     state.online = False
                     cancel.set()
@@ -311,7 +372,7 @@ def test_fast_transfer_live_checks_and_recovery(case, monkeypatch):
         if case != 'ignored':
             delete(batch)
         if case == 'stale':
-            state.rows[-1]['status'] = 0
+            state.rows[-1]['left_until_done'] = 1
 
     source.delete_tasks = remove
     try:
@@ -409,7 +470,7 @@ def test_fast_transfer_checkpoints_and_cancellation(fault, monkeypatch):
         def run_cmd(self, cmd, **kwargs):
             result = super().run_cmd(cmd, **kwargs)
             if 'start' in cmd:
-                tr.rows = [dict(hash_string=item['hash'], percent_done=1, left_until_done=0, status=6, error=0) for item in self.injected]
+                self.load_written_rows()
             return result
 
     qb = Client(conn, tasks, {h: _single_file_torrent(h, 500) for h in hashes})

@@ -42,7 +42,7 @@ def mocked(modern=False, rows=None):
                       'incomplete-dir-enabled': True, 'incomplete-dir': '/incomplete', 'rename-partial-files': True, 'config-dir': '/config/transmission'}
         elif method == 'torrent-get':
             result = {'torrents': copy.deepcopy(rows)}
-        elif method == 'torrent-remove':
+        elif method in {'torrent-remove', 'torrent-start', 'torrent-verify', 'torrent-set'}:
             result = {}
         else:
             raise AssertionError(method)
@@ -84,6 +84,32 @@ def test_rpc_sessions_snapshot_and_safe_delete(modern):
         if modern:
             assert calls[1]['jsonrpc'] == '2.0'
             assert 'hash_string' in next(c['params']['fields'] for c in calls if c['method'] == 'torrent_get')
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize('modern', [False, True])
+def test_transfer_mutations_send_numeric_task_ids(modern):
+    client, calls = mocked(modern)
+    try:
+        client.login()
+        operations = [(client.start_torrents, 'torrent-start', []),
+                      (client.verify_torrents, 'torrent-verify', []),
+                      (client.add_trackers, 'torrent-set', [['https://tracker.example/announce']]),
+                      (client.delete_tasks, 'torrent-remove', [])]
+        for operation, method, extra in operations:
+            operation([12, 13], *extra)
+            request = calls[-1]
+            assert request['method'].replace('_', '-') == method
+            args = request['params' if modern else 'arguments']
+            assert args['ids'] == [12, 13]
+            if method == 'torrent-remove':
+                assert args['delete_local_data' if modern else 'delete-local-data'] is False
+            before = len(calls)
+            for invalid in (0, -1, True, '12'):
+                with pytest.raises(ValueError):
+                    operation([invalid], *extra)
+            assert len(calls) == before
     finally:
         client.close()
 

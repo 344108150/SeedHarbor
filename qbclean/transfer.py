@@ -262,21 +262,29 @@ def target_ready(row, *, paused=False, allow_tracker_errors=False):
 
 def _target_owned(row, added, path, rpc_id=None):
     return (bool(row) and type(added) is int and added > 0 and type(row.get('added_date')) is int and row['added_date'] == added
-            and (rpc_id is None or row.get('id') == rpc_id)
+            and (rpc_id is None or (type(row.get('id')) is int and row['id'] == rpc_id))
             and bool(_norm_prefix(path)) and _norm_prefix(row.get('download_dir')) == _norm_prefix(path))
 
 
-def _target_cleanup_eligible(row, added, path):
-    return (_target_owned(row, added, path) and type(row.get('status')) is int and row['status'] == TR_STATUS_STOPPED
+def _valid_task_id(value):
+    return type(value) is int and value > 0
+
+
+def _target_cleanup_eligible(row, added, path, rpc_id):
+    return (_valid_task_id(rpc_id) and _target_owned(row, added, path, rpc_id)
+            and type(row.get('status')) is int and row['status'] == TR_STATUS_STOPPED
             and type(row.get('percent_done')) in (int, float) and type(row.get('left_until_done')) is int
             and type(row.get('error')) is int
             and not target_ready(row, paused=True, allow_tracker_errors=True))
 
 
+def _source_owned(row, added, path):
+    return (bool(row) and _valid_task_id(added) and type(row.get('added_on')) is int and row['added_on'] == added
+            and bool(path) and row.get('save_path') == path)
+
+
 def _source_paused_owned(row, added, path):
-    return (bool(row) and type(added) is int and added > 0 and type(row.get('added_on')) is int and row['added_on'] == added
-            and bool(path) and row.get('save_path') == path and source_ready(row)
-            and row['state'] in ('pausedUP', 'stoppedUP'))
+    return (_source_owned(row, added, path) and source_ready(row) and row['state'] in ('pausedUP', 'stoppedUP'))
 
 
 def _handover_rows(rows):
@@ -290,12 +298,14 @@ def _handover_rows(rows):
 
 
 def handover_states(client, hashes, *, cancel_event, poll_interval, initial=None, paused=False,
-                    allow_tracker_errors=False):
+                    allow_tracker_errors=False, identities=None):
     """Allow asynchronous startup to settle, without resending any write."""
     identifiers = ['tr:' + ident for ident in hashes]
     if not identifiers:
         return {}
     observed = {}
+    locked = {}
+    rejected = set()
     for attempt in range(6):
         if cancel_event is not None and cancel_event.is_set():
             break
@@ -306,6 +316,23 @@ def handover_states(client, hashes, *, cancel_event, poll_interval, initial=None
                 break
         rows = initial if not attempt and initial is not None else client.torrent_rows(HANDOVER_FIELDS, identifiers)
         observed = _handover_rows(rows)
+        if identities is not None:
+            for ident in hashes:
+                row = observed.get(ident)
+                added, path, *ids = identities[ident]
+                expected_id = locked.get(ident) if not ids else ids[0]
+                if row:
+                    rpc_id = row.get('id')
+                    if not _valid_task_id(rpc_id) or not _target_owned(row, added, path, expected_id):
+                        rejected.add(ident)
+                    else:
+                        locked[ident] = rpc_id
+                elif ident in locked:
+                    rejected.add(ident)
+            for ident in rejected:
+                observed.pop(ident, None)
+            if len(rejected) == len(hashes):
+                break
         if all(target_ready(observed.get(ident), paused=paused, allow_tracker_errors=allow_tracker_errors)
                for ident in hashes):
             break
@@ -335,9 +362,14 @@ def remove_sources(qb, tr, hashes, expected, expected_targets, *, cancel_event=N
     paused = [ident for ident in hashes if _source_paused_owned(
         current.get(ident), expected[ident].get('added_on'), expected[ident].get('save_path'))]
     observed = handover_states(tr, paused, cancel_event=cancel_event, poll_interval=poll_interval,
-                               allow_tracker_errors=allow_tracker_errors)
+                               allow_tracker_errors=allow_tracker_errors, identities={
+                                   ident: expected_targets[ident] for ident in paused})
     eligible = [ident for ident in paused if target_ready(observed.get(ident), allow_tracker_errors=allow_tracker_errors)
                 and _target_owned(observed[ident], *expected_targets[ident])]
+    if eligible and not cancelled():
+        current = _live_sources(qb)
+        eligible = [ident for ident in eligible if _source_paused_owned(
+            current.get(ident), expected[ident].get('added_on'), expected[ident].get('save_path'))]
     if not eligible or (require_all and eligible != hashes) or cancelled():
         return [], None
     failure = None
@@ -646,6 +678,7 @@ def execute_transfer(
     results = []
     failed_tr_hashes = []
     target_added = {}
+    target_ids = {}
     target_paths = {}
     pending_targets = {}
     qb_by_hash = {}
@@ -683,6 +716,7 @@ def execute_transfer(
             'counts_after': counts_after,
             'failed_tr_hashes': list(failed_tr_hashes),
             'target_added': dict(target_added),
+            'target_ids': dict(target_ids),
             'target_paths': dict(target_paths),
             'pending_target_hashes': sorted(pending_targets),
             'paused_source_hashes': list(paused_source_hashes),
@@ -795,16 +829,31 @@ def execute_transfer(
         def _start_batch(items):
             if not items or cancel_requested():
                 return []
+            current_targets = _handover_rows(tr.torrent_rows(HANDOVER_FIELDS, ['tr:' + item['hash'] for item in items]))
+            current_sources = _live_sources(qb)
+            startable = []
+            for item in items:
+                ident = item['hash']
+                original = qb_by_hash[ident]
+                target = current_targets.get(ident)
+                if not _source_paused_owned(current_sources.get(ident), original.get('added_on'), original.get('save_path')):
+                    _record_switch_err(item, RuntimeError('未确认 qB 源任务仍完整暂停，未启动目标任务'))
+                elif not _target_owned(target, target_added[ident], target_paths[ident], target_ids[ident]) or not target_ready(target, paused=True):
+                    _record_switch_err(item, RuntimeError('未确认 TR 目标仍为已校验且暂停的任务，未启动目标任务'))
+                else:
+                    startable.append(item)
+            if not startable or cancel_requested():
+                return []
             try:
-                tr.start_torrents(['tr:' + item['hash'] for item in items])
+                tr.start_torrents([target_ids[item['hash']] for item in startable])
             except BatchRejected as exc:
-                if len(items) == 1:
-                    _record_switch_err(items[0], exc)
+                if len(startable) == 1:
+                    _record_switch_err(startable[0], exc)
                     return []
-                return [started for item in items for started in _start_batch([item])]
+                return [started for item in startable for started in _start_batch([item])]
             except Exception:
                 pass
-            return items
+            return startable
 
         def _complete_pending_switches(force_wait: bool = False):
             nonlocal phase
@@ -842,11 +891,14 @@ def execute_transfer(
                                             poll_interval=poll_interval, fallback=True)
                 confirmed = set(removed)
             else:
-                current = handover_states(tr, batch, cancel_event=cancel_event, poll_interval=poll_interval)
+                current = handover_states(tr, batch, cancel_event=cancel_event, poll_interval=poll_interval,
+                                          identities=expected_targets)
                 if cancel_requested():
                     return
+                current_sources = _live_sources(qb)
                 confirmed = {ident for ident in batch if target_ready(current.get(ident))
-                             and _target_owned(current[ident], *expected_targets[ident])}
+                             and _source_paused_owned(current_sources.get(ident), qb_by_hash[ident].get('added_on'),
+                                                      qb_by_hash[ident].get('save_path'))}
             for item in started:
                 if item['hash'] in confirmed:
                     _record_switch_ok(item)
@@ -869,11 +921,19 @@ def execute_transfer(
                 _checkpoint()
                 return
             target_added[raw_h] = tr_row.get('added_date')
-            pending_targets.pop(raw_h, None)
             if target_ready(tr_row, paused=True):
                 if switch_mode in ('pause_source', 'delete_source'):
+                    expected = qb_by_hash[raw_h]
+                    current = _live_sources(qb).get(raw_h)
+                    if not _source_owned(current, expected.get('added_on'), expected.get('save_path')) or not source_ready(current):
+                        pending_targets[raw_h]['message'] = '源任务身份或状态已变化，未暂停源任务或启动目标任务'
+                        summary['error'] += 1
+                        done_count += 1
+                        _checkpoint()
+                        return
                     phase = 'handover'
                     pending_source.add(raw_h)
+                    pending_targets.pop(raw_h, None)
                     source_paths[raw_h] = qb_by_hash[raw_h].get('save_path')
                     if qb_by_hash[raw_h].get('state') in ('pausedUP', 'stoppedUP'):
                         originally_paused.add(raw_h)
@@ -898,6 +958,7 @@ def execute_transfer(
                         })
                     return
                 # verify_only mode
+                pending_targets.pop(raw_h, None)
                 summary['ok'] += 1
                 entry = {
                     'hash': raw_h, 'name': name, 'status': 'ok',
@@ -912,6 +973,7 @@ def execute_transfer(
                 ledger_dirty += 1
                 _flush_ledger()
             else:
+                pending_targets.pop(raw_h, None)
                 summary['verify_failed'] += 1
                 failed_tr_hashes.append(raw_h)
                 hint = ''
@@ -981,15 +1043,16 @@ def execute_transfer(
                             pending_targets.pop(raw_h)
                         raise RuntimeError('TR 未确认新建对应任务，停止处理此项')
                     target_rpc_id = receipt.get('added_ids', {}).get(raw_h)
-                    if type(target_rpc_id) is not int or target_rpc_id <= 0:
+                    if not _valid_task_id(target_rpc_id):
                         raise RuntimeError('TR 未确认新建任务的编号，停止处理此项')
+                    target_ids[raw_h] = target_rpc_id
                     pending_targets[raw_h]['message'] = 'TR 已添加，尚未确认校验结果，请核对目标任务'
                     _checkpoint()
                     # Transmission 4.0.x torrent-add may ignore labels; set directly via torrent-set in 1 RPC.
                     if labels and not cancel_requested():
                         try:
                             if hasattr(tr, 'rpc'):
-                                tr.rpc('torrent-set', {'ids': [raw_h], 'labels': labels})
+                                tr.rpc('torrent-set', {'ids': [target_rpc_id], 'labels': labels})
                             elif hasattr(tr, 'update_labels'):
                                 tr.update_labels(['tr:' + raw_h], action='set', tags=labels)
                         except Exception:
@@ -1000,13 +1063,13 @@ def execute_transfer(
                         try:
                             qb_trackers = qb.raw_trackers(raw_h)
                             if qb_trackers and not cancel_requested():
-                                tr.add_trackers(['tr:' + raw_h], qb_trackers)
+                                tr.add_trackers([target_rpc_id], qb_trackers)
                         except Exception:
                             pass
 
                     if cancel_requested():
                         break
-                    tr.verify_torrents(['tr:' + raw_h])
+                    tr.verify_torrents([target_rpc_id])
                     pending_targets[raw_h]['message'] = 'TR 已请求校验，结果待核对，未改动源任务'
                     _checkpoint()
                     now = time.time()
@@ -1064,6 +1127,13 @@ def execute_transfer(
                 if st in (TR_STATUS_CHECK_WAIT, TR_STATUS_CHECK):
                     ctx['seen_checking'] = True
                     if now - ctx['last_change_at'] > stall_timeout:
+                        if not _target_owned(row, row.get('added_date'), ctx['target_path'], ctx['target_rpc_id']):
+                            summary['error'] += 1
+                            done_count += 1
+                            pending_targets[raw_h]['message'] = '校验超时且目标身份未确认，未改动源任务'
+                            _checkpoint()
+                            finished_keys.append(raw_h)
+                            continue
                         summary['verify_failed'] += 1
                         pending_targets.pop(raw_h, None)
                         failed_tr_hashes.append(raw_h)
@@ -1137,10 +1207,11 @@ def cleanup_failed_tr(*, connection, report, hashes, tr_factory):
             return []
         for ident, row in current.items():
             created = report.get('target_added', {}).get(ident)
-            if not _target_cleanup_eligible(row, created, report.get('target_paths', {}).get(ident)):
+            if not _target_cleanup_eligible(row, created, report.get('target_paths', {}).get(ident),
+                                            report.get('target_ids', {}).get(ident)):
                 return []
         with suppress(Exception):
-            tr.delete_tasks(tr_ids)
+            tr.delete_tasks([current[ident]['id'] for ident in hashes])
         remaining = _handover_rows(tr.torrent_rows(['hashString'], tr_ids))
         return [ident for ident in hashes if ident not in remaining]
     finally:
@@ -1151,8 +1222,9 @@ def cleanup_source_qb(*, connection, report, hashes, qb_factory, tr_factory):
     expected = {ident: {'added_on': report.get('source_added', {}).get(ident),
                         'save_path': report.get('source_paths', {}).get(ident)} for ident in hashes}
     expected_targets = {ident: (report.get('target_added', {}).get(ident),
-                                report.get('target_paths', {}).get(ident)) for ident in hashes}
-    if report.get('switch_mode') != 'pause_source':
+                                report.get('target_paths', {}).get(ident),
+                                report.get('target_ids', {}).get(ident)) for ident in hashes}
+    if report.get('switch_mode') != 'pause_source' or any(not _valid_task_id(row[2]) for row in expected_targets.values()):
         return []
     qb = qb_factory(resolve_endpoint_connection(connection, report['source_id'], 'qb'))
     try:
@@ -1198,13 +1270,12 @@ def reconcile_transfer(*, connection, report, hashes, qb_factory, tr_factory):
             source_path = report.get('source_paths', {}).get(ident)
             target_added = report.get('target_added', {}).get(ident)
             target_path = report.get('target_paths', {}).get(ident)
-            source_owned = bool(source and type(source_added) is int and source_added > 0 and source_path
-                                and type(source.get('added_on')) is int and source['added_on'] == source_added
-                                and source.get('save_path') == source_path)
+            target_id = report.get('target_ids', {}).get(ident)
+            source_owned = _source_owned(source, source_added, source_path)
             source_ready_now = _source_paused_owned(source, source_added, source_path)
-            target_owned = _target_owned(target, target_added, target_path)
+            target_owned = _valid_task_id(target_id) and _target_owned(target, target_added, target_path, target_id)
             target_ready_now = target_owned and target_ready(target, allow_tracker_errors=bool(report.get('fast_mode')))
-            target_failed_now = _target_cleanup_eligible(target, target_added, target_path)
+            target_failed_now = _target_cleanup_eligible(target, target_added, target_path, target_id)
             safe_actions = []
             if not report.get('interrupted') and ident in failed_targets and target_failed_now:
                 safe_actions.append('cleanup_target')
