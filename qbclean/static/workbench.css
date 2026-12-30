@@ -654,3 +654,5 @@ button.kept-site-chip:hover{background:var(--color-danger-bg);border-color:var(-
 
 .dev-space{color:var(--text-secondary);white-space:nowrap}
 .dev-space:empty{display:none}
+
+.client-free-space{white-space:nowrap}

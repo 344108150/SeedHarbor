@@ -354,11 +354,30 @@ function renderStatusBar() {
 
   const cEl = $('#client-filtered-count');
   const sEl = $('#client-total-size');
+  const fEl = $('#client-free-space');
   const scEl = $('#client-status-counts');
   const dlEl = $('#client-speed-dl');
   const upEl = $('#client-speed-up');
   if (cEl) cEl.textContent = `${number(filteredTotal)} / ${number(baseTotal)}`;
   if (sEl) sEl.textContent = bytes(size);
+  if (fEl) {
+    const onlineClients = (clientData?.clients || []).filter(c => c.online);
+    const scope = clientActiveId === 'all'
+      ? onlineClients
+      : onlineClients.filter(c => c.id === clientActiveId);
+    const known = scope.filter(c => c.free_space != null && Number.isFinite(Number(c.free_space)));
+    if (known.length) {
+      const totalFree = known.reduce((acc, c) => acc + Number(c.free_space), 0);
+      const minFree = Math.min(...known.map(c => Number(c.free_space)));
+      fEl.textContent = `剩余 ${bytes(totalFree)}`;
+      fEl.title = known.map(c => `${c.name || c.id}：剩余 ${bytes(c.free_space)}`).join('\n');
+      fEl.classList.toggle('error-text', minFree < 10 * 1073741824);
+    } else {
+      fEl.textContent = '';
+      fEl.title = '';
+      fEl.classList.remove('error-text');
+    }
+  }
   if (scEl) scEl.textContent = `做种 ${number(s.seeding || 0)} · 下载 ${number(s.downloading || 0)} · 暂停 ${number(s.paused || 0)} · 异常 ${number(s.error || 0)}`;
   if (dlEl) dlEl.textContent = `↓ ${formatSpeed(dl)}`;
   if (upEl) upEl.textContent = `↑ ${formatSpeed(up)}`;
