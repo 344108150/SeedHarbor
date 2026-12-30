@@ -129,6 +129,10 @@ class _MultiNASClient:
         return best or None
 
     def _split(self, request):
+        if request.get('op') == 'probe':
+            # An unfiltered connectivity probe belongs to the primary host only;
+            # extra hosts are checked separately by diagnostics and their own tests.
+            return {self.primary_key: request}
         prefixes = [key for key in self.routes if key]
         parts = {key: {} for key in self.routes}
         any_routed = False
@@ -152,7 +156,7 @@ class _MultiNASClient:
                         parts[route][key] = items
             else:
                 parts[self.primary_key][key] = value
-        if not any_routed and request.get('op') not in ('probe',):
+        if not any_routed:
             return {self.primary_key: request}
         out = {}
         for route, body in parts.items():
