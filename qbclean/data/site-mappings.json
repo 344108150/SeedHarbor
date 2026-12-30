@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated_at": "2026-12-07",
+  "updated_at": "2026-12-30",
   "hosts": {
     "chdbits.xyz": "ptd:chdbits",
     "tracker.rainbowisland.co": "ptd:chdbits",
@@ -15,7 +15,8 @@
     "tracker.cccseal.com": "ptd:ptskit",
     "tracker.kame.gay": "ptd:kamept",
     "tracker.yzyy.asia": "ptd:yzyy",
-    "www.pttime.fun": "ptd:pttime"
+    "www.pttime.fun": "ptd:pttime",
+    "tracker.cinefiles.info": "ptd:audiences"
   },
   "sites": []
 }

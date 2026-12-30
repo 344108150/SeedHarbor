@@ -16,6 +16,9 @@ CATALOG = json.loads((_DATA_DIR / "pt-depiler.json").read_text(encoding='utf-8')
 SITE_MAPPINGS = json.loads((_DATA_DIR / "site-mappings.json").read_text(encoding='utf-8')) if (_DATA_DIR / "site-mappings.json").is_file() else {"version": 1, "hosts": {}, "sites": []}
 BY_ID = {}
 HOSTS = collections.defaultdict(set)
+# Alternate/backup tracker domains that must keep resolving even if a cached
+# catalog copy replaces site-mappings.json (key: tracker host, value: site id).
+BUILTIN_HOST_ALIASES = {'tracker.cinefiles.info': 'ptd:audiences'}
 
 
 def normalize_host(host):
@@ -49,7 +52,7 @@ def _rebuild_index():
                 HOSTS[host].add(site_id)
                 if host.startswith("www."):
                     HOSTS[host[4:]].add(site_id)
-    for raw_host, target in (SITE_MAPPINGS.get("hosts") or {}).items():
+    for raw_host, target in {**BUILTIN_HOST_ALIASES, **(SITE_MAPPINGS.get("hosts") or {})}.items():
         host = normalize_host(raw_host)
         target_id = str(target).strip()
         if host and target_id:

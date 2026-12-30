@@ -146,3 +146,10 @@ def test_homepage_accepts_http_but_never_uses_tracker_urls_or_guessed_aliases(mo
     monkeypatch.setitem(sites.BY_ID, 'custom:test', {'trackerUrls': ['https://tracker.invalid/announce']})
     assert sites.site_homepage('custom:test') == ''
     assert sites.site_homepage('alias:demo') == ''
+
+
+def test_cinefiles_backup_tracker_maps_to_audiences():
+    for host in ("tracker.cinefiles.info", "TRACKER.CINEFILES.INFO."):
+        match = resolve_site(host, {})
+        assert match["id"] == "ptd:audiences"
+        assert match["match"] == "exact"
