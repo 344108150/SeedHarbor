@@ -57,3 +57,24 @@ def test_bonus_official_check_supports_resolved_groups_and_legacy_shape():
     assert _is_official_for_site({"release": {"groups": [{"group": "ADWeb", "site_id": "ptd:audiences"}]}}, "ptd:audiences")
     assert not _is_official_for_site({"release": {"groups": [{"group": "ADWeb", "site_id": "ptd:audiences"}]}}, "ptd:mteam")
     assert _is_official_for_site({"release": {"official": True, "site_id": "ptd:hdhome"}}, "ptd:hdhome")
+
+
+def test_selection_site_modes_override_global_official_switch():
+    tasks = {
+        "m": {"client_id": "qb", "sites": ["mteam"], "release": {"sites": ["audiences"]}},  # cross-seed at mteam, not official
+        "a": {"client_id": "qb", "sites": ["audiences"], "release": {"sites": ["audiences"]}},
+        "u": {"client_id": "qb", "sites": ["ubits"], "release": {"sites": ["audiences"]}},  # non-official at ubits
+    }
+    base = Selection(keep_sites=["mteam", "audiences", "ubits"], keep_official_only=True)
+    # Global official-only: mteam task (non-official) is not kept, audiences official is kept
+    assert selection_keeps_resource(["m"], tasks, base) is False
+    assert selection_keeps_resource(["a"], tasks, base) is True
+    # mteam set to whole-site keep: its cross-seed task is now protected
+    keep_mteam = base.model_copy(update={"keep_site_modes": {"mteam": "all"}})
+    assert selection_keeps_resource(["m"], tasks, keep_mteam) is True
+    assert selection_keeps_resource(["a"], tasks, keep_mteam) is True
+    # Global switch off but audiences explicitly official-only: official task kept, others not in keep list
+    off = Selection(keep_sites=["audiences"], keep_site_modes={"audiences": "official"})
+    assert selection_keeps_resource(["a"], tasks, off) is True
+    assert selection_keeps_resource(["u"], tasks, off) is False
+    assert selection_keeps_resource(["m"], tasks, off) is False

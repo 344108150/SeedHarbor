@@ -21,7 +21,7 @@ def export_settings(state):
                       'order': [g['id'] for g in groups]}
     profiles = {key: {k: value[k] for k in ('group', 'note') if k in value} for key, value in state.site_profiles.items()}
     return {'format': 'seedharbor-settings', 'version': 1, 'created_at': time.time(), 'sections': {
-        'stations': {k: policy[k] for k in ('resource_keep_sites', 'resource_keep_sites_by_client', 'keep_official_only', 'sites', 'aliases', 'defaults', 'include_cross_seed')},
+        'stations': {k: policy[k] for k in ('resource_keep_sites', 'resource_keep_sites_by_client', 'keep_official_only', 'keep_site_modes', 'sites', 'aliases', 'defaults', 'include_cross_seed')},
         'profiles': {'sites': profiles, 'groups': group_settings,
                      'release_groups': copy.deepcopy(state.release_mappings)},
         'presets': [{k: v[k] for k in ('id', 'name', 'filters')} for v in state.filter_presets.values()],
@@ -49,7 +49,7 @@ def validate_bundle(bundle):
     try:
         if 'stations' in sections:
             value = sections['stations']
-            fields = ('resource_keep_sites', 'resource_keep_sites_by_client', 'keep_official_only', 'sites', 'aliases', 'defaults', 'include_cross_seed')
+            fields = ('resource_keep_sites', 'resource_keep_sites_by_client', 'keep_official_only', 'keep_site_modes', 'sites', 'aliases', 'defaults', 'include_cross_seed')
             exact(value, fields)
             policy = Policy(**value).model_dump()
             if max(len(policy[k]) for k in ('resource_keep_sites', 'sites', 'aliases')) > 3000:
@@ -63,6 +63,15 @@ def validate_bundle(bundle):
                     raise ValueError('下载器保留站点设置数量过多。')
                 clean_by_client[str(client)] = sorted({str(site) for site in sites})
             policy['resource_keep_sites_by_client'] = clean_by_client
+            modes = policy.get('keep_site_modes') or {}
+            if not isinstance(modes, dict) or len(modes) > 3000:
+                raise ValueError('站点官种保留设置数量过多。')
+            clean_modes = {}
+            for site, mode in modes.items():
+                if mode not in ('all', 'official') or len(str(site)) > 200:
+                    raise ValueError('站点官种保留设置格式不正确。')
+                clean_modes[str(site)] = mode
+            policy['keep_site_modes'] = clean_modes
             for host, target in policy['aliases'].items():
                 if not re.fullmatch(r'[a-zA-Z0-9._-]{1,253}', host) or len(target) > 250:
                     raise ValueError('Tracker 映射必须使用域名，不能携带完整 URL 或密钥。')

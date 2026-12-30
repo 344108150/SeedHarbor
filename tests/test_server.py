@@ -516,6 +516,12 @@ def test_resource_keep_sites_per_downloader_and_official_only_are_saved(context,
     assert saved.resource_keep_sites==['a.pt','b.pt']
     assert saved.resource_keep_sites_by_client=={'qb':['a.pt'],'qb-2':['b.pt','c.pt']}
     assert saved.keep_official_only is True
+    result=client.post('/api/resource-sites',headers=headers,json={
+        'sites':['a.pt','b.pt'],'by_client':{'qb':['a.pt'],'qb-2':['b.pt','c.pt']},'official_only':True,
+        'site_modes':{'b.pt':'all','a.pt':'official','bad.pt':'invalid'}})
+    assert result.status_code==200
+    assert result.json()['site_modes']=={'b.pt':'all','a.pt':'official'}
+    assert server.State().policy.keep_site_modes=={'b.pt':'all','a.pt':'official'}
 
 
 def test_extra_downloader_connection_test_closes_client_without_context_manager(context, monkeypatch):

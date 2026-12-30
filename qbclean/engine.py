@@ -206,6 +206,7 @@ def selection_keeps_resource(hashes, tasks, selection):
     by_client = getattr(selection, 'keep_sites_by_client', None) or {}
     global_keep = set(getattr(selection, 'keep_sites', None) or ())
     official_only = bool(getattr(selection, 'keep_official_only', False))
+    site_modes = getattr(selection, 'keep_site_modes', None) or {}
     for h in hashes:
         task = tasks.get(h)
         if not task:
@@ -215,7 +216,11 @@ def selection_keeps_resource(hashes, tasks, selection):
             continue
         task_official = set(official_sites(task))
         for station in task.get('sites') or ():
-            if station in keep and (not official_only or station in task_official):
+            if station not in keep:
+                continue
+            mode = site_modes.get(station)
+            station_official_only = (mode == 'official') if mode in ('all', 'official') else official_only
+            if not station_official_only or station in task_official:
                 return True
     return False
 
@@ -524,7 +529,7 @@ def make_plan(snapshot, policy, selection, observations=None, reference_resolver
         for ident in selection.resource_ids:
             group = groups[ident]
             if selection_keeps_resource(group['hashes'], task_by_hash, selection):
-                if selection.keep_official_only:
+                if selection.keep_official_only and 'all' not in (selection.keep_site_modes or {}).values():
                     raise ValueError('所选资源仍有保留站点的官种做种（只保留官种已开启），已阻止清理')
                 raise ValueError('所选资源仍有希望保留的站点做种，已阻止清理')
             if not group['eligible'] and not (selection.allow_protected and group['selectable']):

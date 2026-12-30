@@ -149,6 +149,7 @@ class Policy(BaseModel):
     resource_keep_sites: list[str] = Field(default_factory=list)
     resource_keep_sites_by_client: dict[str, list[str]] = Field(default_factory=dict)
     keep_official_only: bool = False
+    keep_site_modes: dict[str, str] = Field(default_factory=dict)
 
 
 class Selection(BaseModel):
@@ -159,6 +160,7 @@ class Selection(BaseModel):
     keep_sites: list[str] = Field(default_factory=list)
     keep_sites_by_client: dict[str, list[str]] = Field(default_factory=dict)
     keep_official_only: bool = False
+    keep_site_modes: dict[str, str] = Field(default_factory=dict)
     allow_protected: bool = False
     allow_unmeasured: bool = False
     auto_sync: bool = False
@@ -168,6 +170,7 @@ class ResourceSites(BaseModel):
     sites: list[str] = Field(default_factory=list, max_length=1000)
     by_client: dict[str, list[str]] | None = None
     official_only: bool | None = None
+    site_modes: dict[str, str] | None = None
 
 
 class Execute(BaseModel):

@@ -966,11 +966,18 @@ def resource_sites(value: ResourceSites):
             }
         if value.official_only is not None:
             state.policy.keep_official_only = bool(value.official_only)
+        if value.site_modes is not None:
+            state.policy.keep_site_modes = {
+                str(site).strip(): mode
+                for site, mode in value.site_modes.items()
+                if str(site).strip() and mode in ('all', 'official')
+            }
         save('policy.json', state.policy.model_dump())
         state.plans.clear()
     return {'sites': state.policy.resource_keep_sites,
             'by_client': state.policy.resource_keep_sites_by_client,
-            'official_only': state.policy.keep_official_only}
+            'official_only': state.policy.keep_official_only,
+            'site_modes': state.policy.keep_site_modes}
 
 
 @app.get('/api/filter-presets')

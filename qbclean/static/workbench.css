@@ -656,3 +656,9 @@ button.kept-site-chip:hover{background:var(--color-danger-bg);border-color:var(-
 .dev-space:empty{display:none}
 
 .client-free-space{white-space:nowrap}
+
+.kept-site-chip-wrap{display:inline-flex;align-items:center;border:1px solid var(--border-strong);border-radius:var(--radius-pill);background:var(--accent-pill-bg);overflow:hidden}
+.kept-site-chip-wrap .kept-site-chip{border:0;border-radius:0;background:transparent;padding:4px 6px 4px 8px}
+.kept-site-mode{border:0;border-left:1px solid var(--border-subtle);background:transparent;color:var(--text-secondary);font-size:10px;line-height:16px;padding:2px 8px 2px 6px;height:auto;width:auto;cursor:pointer;white-space:nowrap}
+.kept-site-mode:hover{background:var(--accent-nav-active);color:var(--text-primary)}
+.kept-site-mode.official{color:var(--text-primary);font-weight:600}

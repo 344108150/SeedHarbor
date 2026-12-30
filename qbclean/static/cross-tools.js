@@ -60,7 +60,7 @@ function cleanColumnFilters(filters){
 }
 function captureCrossFilters(){
  const sort=table=>typeof table?.getSorters==='function'?table.getSorters().map(s=>({field:s.field,dir:s.dir})):[];
- return {keep_sites:[...(crossSites||[])],keep_sites_by_client:crossKeptByClient?Object.fromEntries(Object.entries(crossKeptByClient).map(([id,set])=>[id,[...set]])):{},keep_official_only:Boolean(typeof crossKeepOfficial!=='undefined'&&crossKeepOfficial),site_hosts:Object.fromEntries((data?.sites||[]).map(s=>[s.id,s.hosts||[]])),resource_query:$('#cross-task-search').value,site_query:$('#cross-site-search').value,kind:$('#cross-kind').value,resource_filters:cleanColumnFilters(crossColumnFilters),site_filters:cleanColumnFilters(crossSiteColumnFilters),resource_sort:sort(crossTable),site_sort:crossStationSort,site_group:$('#cross-site-group').value};
+ return {keep_sites:[...(crossSites||[])],keep_sites_by_client:crossKeptByClient?Object.fromEntries(Object.entries(crossKeptByClient).map(([id,set])=>[id,[...set]])):{},keep_official_only:Boolean(typeof crossKeepOfficial!=='undefined'&&crossKeepOfficial),keep_site_modes:typeof cleanSiteModes==='function'?cleanSiteModes():{},site_hosts:Object.fromEntries((data?.sites||[]).map(s=>[s.id,s.hosts||[]])),resource_query:$('#cross-task-search').value,site_query:$('#cross-site-search').value,kind:$('#cross-kind').value,resource_filters:cleanColumnFilters(crossColumnFilters),site_filters:cleanColumnFilters(crossSiteColumnFilters),resource_sort:sort(crossTable),site_sort:crossStationSort,site_group:$('#cross-site-group').value};
 }
 function renderPresetOptions(selectedId=$('#cross-preset').value){
  $('#cross-preset').innerHTML='<option value="">未保存的筛选</option>'+crossPresets.map(p=>`<option value="${esc(p.id)}">${esc(p.name)}${p.id===defaultPresetId?' · 默认':''}</option>`).join('');
@@ -101,7 +101,7 @@ function openSavePreset(update=false){
 function applyCrossPreset(){
  const p=crossPresets.find(p=>p.id===$('#cross-preset').value);if(!p)return;
  const f=p.filters,resolved=resolvePresetSites(f,data?.sites||[]);
- if(f.keep_sites_by_client&&typeof crossKeptByClient!=='undefined'&&crossKeptByClient){for(const [id,list]of Object.entries(f.keep_sites_by_client)){const r=resolvePresetSites({keep_sites:list||[],site_hosts:f.site_hosts},data?.sites||[]);crossKeptByClient[id]=r.selected;}crossKeepOfficial=Boolean(f.keep_official_only);}
+ if(f.keep_sites_by_client&&typeof crossKeptByClient!=='undefined'&&crossKeptByClient){for(const [id,list]of Object.entries(f.keep_sites_by_client)){const r=resolvePresetSites({keep_sites:list||[],site_hosts:f.site_hosts},data?.sites||[]);crossKeptByClient[id]=r.selected;}crossKeepOfficial=Boolean(f.keep_official_only);if(f.keep_site_modes&&typeof crossSiteModes!=='undefined')crossSiteModes={...f.keep_site_modes};}
  if(typeof setActiveKept==='function')setActiveKept(resolved.selected);else crossSites=resolved.selected;
  crossSelected.clear();activePlan=null;crossStationSort=f.site_sort?.length?f.site_sort:[{field:'profile',dir:'asc'}];$('#cross-site-group').value=f.site_group||'all';if(!$('#cross-site-group').value)$('#cross-site-group').value='all';
  crossColumnFilters=structuredClone(f.resource_filters||{});crossSiteColumnFilters=structuredClone(f.site_filters||{});

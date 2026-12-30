@@ -182,12 +182,15 @@ def migrate_policy(policy, snapshot, previous=None):
     consumed = set()
     changed = set()
     preferred_destinations, preferred_consumed = set(), set()
+    modes = dict(policy.keep_site_modes or {})
     for host in observed_hosts(snapshot):
         old = resolve_site(host, old_aliases)
         new = resolve_site(host, policy.aliases)
         if old['id'] in policy.resource_keep_sites:
             preferred_destinations.add(new['id'])
             preferred_consumed.add(old['id'])
+        if old['id'] in modes and old['id'] != new['id']:
+            modes.setdefault(new['id'], modes.pop(old['id']))
         # Canonical rule is authoritative once migrated. Otherwise accept the
         # legacy manual label, automatic label, or exact raw domain rule.
         legacy_alias = next((v for k, v in old_aliases.items() if normalize_host(k) == normalize_host(host)), None)
@@ -207,4 +210,5 @@ def migrate_policy(policy, snapshot, previous=None):
         if key in consumed or key in changed:
             result.sites[key] = merge_rules(rules)
     result.resource_keep_sites = sorted((set(policy.resource_keep_sites) - preferred_consumed) | preferred_destinations)
+    result.keep_site_modes = modes
     return result
