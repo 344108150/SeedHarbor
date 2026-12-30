@@ -75,6 +75,14 @@ def tr_bucket(status: int, err: int, pct: float) -> str:
     return 'seeding'
 
 
+def _free_space(value):
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number >= 0 else None
+
+
 def _normalize_qb_row(h: str, t: dict) -> dict:
     sz = int(t.get('size') or t.get('total_size') or 0)
     raw_tags = str(t.get('tags') or '')
@@ -409,6 +417,7 @@ class ClientSyncHub:
                     'id': 'qb', 'name': qb_label, 'kind': 'qb', 'online': True,
                     'count': len(items), 'upspeed': c_up, 'dlspeed': c_dl,
                     'alt_speed': lim['alt_enabled'], 'limits': lim,
+                    'free_space': _free_space(self._qb_server_state.get('free_space_on_disk')),
                 }
                 return items, meta, None
             except Exception as exc:
@@ -500,6 +509,7 @@ class ClientSyncHub:
                     'id': cid, 'name': label, 'kind': 'qb', 'online': True,
                     'count': len(items), 'upspeed': c_up, 'dlspeed': c_dl,
                     'alt_speed': lim['alt_enabled'], 'limits': lim,
+                    'free_space': _free_space(st['server_state'].get('free_space_on_disk')),
                 }
                 return items, meta, None
             except Exception as exc:
@@ -580,6 +590,7 @@ class ClientSyncHub:
                     'id': 'transmission', 'name': tr_label, 'kind': 'transmission', 'online': True,
                     'count': len(items), 'upspeed': c_up, 'dlspeed': c_dl,
                     'alt_speed': self._tr_limits.get('alt_enabled', False), 'limits': dict(self._tr_limits),
+                    'free_space': _free_space(self._tr_limits.get('free_space')),
                 }
                 return items, meta, None
             except Exception as exc:
@@ -953,7 +964,8 @@ class ClientSyncHub:
             'clients': [
                 {'id': c['id'], 'name': c['name'], 'online': c['online'],
                  'count': c['count'], 'alt_speed': c.get('alt_speed', False),
-                 'upspeed': c.get('upspeed', 0), 'dlspeed': c.get('dlspeed', 0)}
+                 'upspeed': c.get('upspeed', 0), 'dlspeed': c.get('dlspeed', 0),
+                 'free_space': c.get('free_space')}
                 for c in clients
             ],
         }

@@ -137,6 +137,7 @@ class TransmissionClient(TorrentReader):
             'alt_enabled': bool(s.get('alt_speed_enabled')),
             'dl_limit_kib': int(s.get('speed_limit_down') or 0) if s.get('speed_limit_down_enabled') else 0,
             'up_limit_kib': int(s.get('speed_limit_up') or 0) if s.get('speed_limit_up_enabled') else 0,
+            'free_space': s.get('download-dir-free-space'),
         }
 
     def set_speed_limits(self, *, toggle_alt=False, alt_enabled=None, dl_limit_kib=None, up_limit_kib=None):

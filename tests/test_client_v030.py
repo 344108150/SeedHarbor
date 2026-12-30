@@ -37,7 +37,7 @@ class _FakeQB:
             return _FakeResponse({
                 'rid': 1,
                 'full_update': True,
-                'server_state': {'use_alt_speed_limits': False, 'dl_rate_limit': 0, 'up_rate_limit': 1024 * 500},
+                'server_state': {'use_alt_speed_limits': False, 'dl_rate_limit': 0, 'up_rate_limit': 1024 * 500, 'free_space_on_disk': 123456789012},
                 'torrents': {
                     'aaa111': {
                         'name': 'Movie.2025.2160p.WEB-DL-TEST',
@@ -189,6 +189,7 @@ def test_client_workbench_routes_and_guards(v030_context):
     w = client.get('/api/widget/summary', headers=headers)
     assert w.status_code == 200
     assert w.json()['total'] == 1
+    assert w.json()['clients'][0]['free_space'] == 123456789012
 
     # Detail endpoint
     det = client.get('/api/client/torrent-detail?client_id=qb&hash=aaa111', headers=headers)

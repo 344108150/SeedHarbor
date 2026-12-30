@@ -146,6 +146,7 @@ async function refreshOverviewInstances(force=false){
    <div class="qui-ov-inst-head"><span class="client-dl-badge ${c.id==='qb'?'qb':'tr'}">${c.id==='qb'?'qB':'TR'}</span><strong>${esc(c.name)}</strong><span class="qui-ov-pill ${c.online?'ok':'err'}">${c.online?'在线':'离线'}</span><button type="button" class="text-button" data-ov-open-client="${esc(c.id)}">打开 →</button></div>
    <div class="qui-ov-inst-metrics">
     <div><span>任务数</span><strong>${number(c.count||0)}</strong></div>
+    <div><span>剩余空间</span><strong class="${c.online&&c.free_space!=null&&c.free_space<10*1073741824?'error-text':''}" title="${c.online?'下载器报告的所在磁盘可用空间':'离线时无法读取'}">${c.online&&c.free_space!=null?bytes(c.free_space):'—'}</strong></div>
     <div><span>上传</span><strong class="client-speed up">↑ ${fmt(c.upspeed)}</strong></div>
     <div><span>下载</span><strong class="client-speed dl">↓ ${fmt(c.dlspeed)}</strong></div>
     <div><span>限速模式</span><strong class="qui-ico-btn"><svg class="ui-icon" aria-hidden="true"><use href="/static/icons.svg#${c.alt_speed?'turtle':'rabbit'}"></use></svg><span>${c.alt_speed?'备用限速':'全速'}</span></strong></div>
@@ -341,7 +342,7 @@ function deviceSummary(row,kind){
   <span class="service-icon ${deviceIconClass(kind)}"><svg class="ui-icon" aria-hidden="true"><use href="/static/icons.svg#${deviceIcon(kind)}"></use></svg></span>
   <div class="dev-main">
    <div class="dev-title"><strong>${esc(title)}</strong><span class="dev-kind">${kind==='ssh'?(row.extra?'SSH · 额外主机':'SSH · 主扫描主机'):deviceKindLabel(row,kind)+(row.extra?'':' · 默认')}</span>${flags}</div>
-   <div class="dev-sub">${esc(meta)}</div>
+   <div class="dev-sub">${esc(meta)}${kind==='ssh'?'':`<span class="dev-space" data-device-space="${esc(row.rid)}"></span>`}</div>
   </div>
   <div class="dev-row-actions">
    <button type="button" class="button secondary small" data-dev-action="edit" data-dev-key="${esc(row.rid)}">编辑</button>
@@ -431,6 +432,20 @@ function renderDeviceLists(){
  }
  syncDraftsFromDom();
  if(typeof renderConnectionHealth==='function')renderConnectionHealth();
+ refreshDeviceSpaces();
+}
+
+async function refreshDeviceSpaces(){
+ const nodes=document.querySelectorAll('[data-device-space]');
+ if(!nodes.length||typeof api!=='function')return;
+ try{
+  const w=await api('widget/summary');
+  const map=new Map((w?.clients||[]).map(c=>[String(c.id),c]));
+  for(const el of nodes){
+   const key=String(el.dataset.deviceSpace||'').replace(/^extra:dl:/,''),client=map.get(key);
+   el.textContent=client?.online&&client.free_space!=null?` · 剩余 ${bytes(client.free_space)}`:'';
+  }
+ }catch{}
 }
 
 function syncDraftsFromDom(){
