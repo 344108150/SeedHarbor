@@ -147,7 +147,11 @@ function renderConnectionHealth(){
   if(!addedList.length){cap.textContent='未添加连接 ▾';cap.dataset.state='unchecked';}
   else if(connectionCheckPending){cap.textContent='检查中… ▾';cap.dataset.state='checking';}
   else if(states.some(s=>s==='offline')){cap.textContent='连接异常 ▾';cap.dataset.state='offline';}
-  else if(states.every(s=>s==='online')){cap.textContent=`${addedList.length} 台在线 ▾`;cap.dataset.state='online';}
+  else if(states.every(s=>s==='online')){
+  const extraHosts=(connectionConfig?.extra_ssh_hosts||[]).filter(h=>h.enabled&&h.host).length;
+  const totalDevices=configuredDownloaders().length+(isServiceAdded('nas')?1:0)+extraHosts;
+  cap.textContent=totalDevices>addedList.length?`${totalDevices} 台设备 ▾`:`${addedList.length} 台在线 ▾`;cap.dataset.state='online';
+ }
   else{cap.textContent=`连接状态 (${addedList.length}) ▾`;cap.dataset.state='stale';}
  }
  const hasDownloader=(typeof downloaderWebUiUrl==='function')&&(Boolean(downloaderWebUiUrl('qb'))||Boolean(downloaderWebUiUrl('transmission')));
