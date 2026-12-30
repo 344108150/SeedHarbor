@@ -540,22 +540,35 @@
     </article>
   </section>
   <section id="page-settings" class="page hidden">
-    <div class="page-heading"><div><div class="eyebrow">CONNECTIONS & SCOPE</div><h1>目录与连接</h1><p>通过下载器接口及 SSH 访问 NAS；连接和缓存保存在运行服务的设备上。</p></div></div>
+    <div class="page-heading"><div><div class="eyebrow">CONNECTIONS & SCOPE</div><h1>设置</h1><p>下载器、文件主机、扫描范围与界面偏好；配置与缓存只保存在本机。</p></div></div>
     <div class="settings-shell">
-      <div class="settings-transfer-entry"><button id="open-transfer-modal-btn" type="button" class="text-button">qB → TR 转种 ↗</button><button id="updates-button" type="button" class="text-button">软件更新</button><button id="settings-transfer-button" type="button" class="text-button">备份与迁移 ↗</button></div><div id="settings-tabs" class="settings-tabs" role="tablist" aria-label="设置分类"><button type="button" role="tab" aria-selected="true" data-settings-tab="connection" class="active">设备连接</button><button type="button" role="tab" aria-selected="false" data-settings-tab="directories">扫描与路径映射</button><button type="button" role="tab" aria-selected="false" data-settings-tab="notifications">通知推送</button><button type="button" role="tab" aria-selected="false" data-settings-tab="appearance">外观与性能</button></div>
+      <div class="settings-transfer-entry"><button id="open-transfer-modal-btn" type="button" class="text-button">qB → TR 转种 ↗</button><button id="updates-button" type="button" class="text-button">软件更新</button><button id="settings-transfer-button" type="button" class="text-button">备份与迁移 ↗</button></div><div id="settings-tabs" class="settings-tabs" role="tablist" aria-label="设置分类"><button type="button" role="tab" aria-selected="true" data-settings-tab="connection" class="active">设备连接</button><button type="button" role="tab" aria-selected="false" data-settings-tab="directories">目录与路径映射</button><button type="button" role="tab" aria-selected="false" data-settings-tab="notifications">通知推送</button><button type="button" role="tab" aria-selected="false" data-settings-tab="appearance">外观与性能</button></div>
       <section data-settings-pane="connection" role="tabpanel">
-        <div class="connection-toolbar">
-          <div class="connection-add-buttons" role="group" aria-label="添加连接">
-            <button type="button" class="button secondary" data-add-connection="qb">＋ 添加 qBittorrent</button>
-            <button type="button" class="button secondary" data-add-connection="transmission">＋ 添加 Transmission</button>
-            <button type="button" class="button secondary" data-add-connection="nas">＋ 添加 NAS</button>
+        <div class="device-section">
+          <div class="device-section-head">
+            <div><h2>下载器</h2><p class="muted">qBittorrent / Transmission，可添加任意多台；任务、tracker 与文件引用统一核对。</p></div>
+            <div class="device-section-actions">
+              <button type="button" class="button secondary small" data-add-device="qb">＋ qBittorrent</button>
+              <button type="button" class="button secondary small" data-add-device="transmission">＋ Transmission</button>
+              <button type="button" id="diagnostics-button" class="button secondary small">连接诊断</button>
+            </div>
           </div>
-          <div class="connection-toolbar-meta">
-            <button type="button" id="diagnostics-button" class="button secondary">连接诊断</button>
-            <span class="muted">密码在本机加密保存</span>
-          </div>
+          <div id="device-list-downloaders" class="device-list"></div>
+          <p id="device-empty-downloaders" class="device-empty muted hidden">还没有添加下载器；点击右上角按钮添加第一台。</p>
         </div>
-        <form id="connection-form" novalidate>
+        <div class="device-section">
+          <div class="device-section-head">
+            <div><h2>文件主机 <span class="device-section-tag">SSH</span></h2><p class="muted">用于扫描磁盘、统计占用与删除文件；密钥登录时私钥路径留空会自动尝试 ~/.ssh 与 ssh-agent。</p></div>
+            <div class="device-section-actions">
+              <button type="button" class="button secondary small" data-add-device="ssh">＋ SSH 主机</button>
+            </div>
+          </div>
+          <div id="device-list-hosts" class="device-list"></div>
+          <p id="device-empty-hosts" class="device-empty muted hidden">还没有添加文件主机；仅使用下载器统计时可以不加。</p>
+        </div>
+        <p class="muted settings-footnote">修改后点击卡片里的「保存」生效；密码只做本机加密保存。连接状态不代表缓存已同步，统计前请在总览点击「同步数据」。</p>
+        <div id="device-live-result" class="info-box hidden"></div>
+<form id="connection-form" novalidate class="hidden">
           <div id="connection-empty" class="panel connection-empty hidden">
             <h2>还没有添加连接</h2>
             <p class="muted">点击上方按钮添加下载器（qBittorrent / Transmission）或 NAS（SSH），添加后会显示对应的配置卡片和右上角状态。</p>
@@ -570,8 +583,9 @@
             <p class="muted extra-host-description">支持同时挂载多个 qBittorrent / Transmission 实例统一去重统计，以及保存多台 NAS / SSH 主机随时测试或切换。</p>
             <div id="extra-connection-cards" class="connection-cards"></div>
           </div>
-        </form><p class="settings-footnote muted">右上角仅显示已添加的连接；点击状态标签可单独重新检查。页面打开时每分钟轻量检查一次，任务运行时暂停。</p>
+        </form>
       </section>
+
       <section data-settings-pane="directories" class="hidden" role="tabpanel">
         <form id="scope-form"><article class="panel directory-card"><div class="panel-head"><h2>扫描范围</h2><span id="settings-root-count" class="tag"></span></div>
           <p class="muted">自动发现当前任务目录，并在本机记住历史记录。旧目录可从下方台账加入；移除扫描条目不会删除文件。</p>

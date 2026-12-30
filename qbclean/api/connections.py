@@ -157,7 +157,10 @@ def create_router(*, current_state, idle_required, save, save_credentials=None, 
         try:
             with nas_factory(config) as nas:
                 result = nas.run({"op": "probe"})
-            return {**result, "fingerprint": config.ssh_fingerprint or state.connection.ssh_fingerprint}
+            if host_id:
+                stored = next((h.fingerprint for h in state.connection.extra_ssh_hosts if h.id == host_id), "")
+                return {**result, "fingerprint": stored or config.ssh_fingerprint}
+            return {**result, "fingerprint": state.connection.ssh_fingerprint or config.ssh_fingerprint}
         except Exception as exc:
             raise HTTPException(400, str(exc) if isinstance(exc, (ValueError, RuntimeError)) else f"SSH 连接失败：{type(exc).__name__}。请检查地址、用户名和密码。") from None
 

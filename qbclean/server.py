@@ -103,7 +103,134 @@ def save(name, value, *, durable=False):
             os.close(fd)
 
 
-def nas_client(connection):
+class _MultiNASClient:
+    """Route remote file operations to the SSH host owning each path."""
+
+    _ROUTE_KEYS = ('paths', 'roots', 'directories', 'files', 'volumes', 'excludes',
+                   'hard_excludes', 'approved_paths', 'approved_directories', 'retained_paths')
+
+    def __init__(self, routes, primary_key=''):
+        self.routes = routes
+        self.primary_key = primary_key
+        self.clients = {key: item[0] for key, item in routes.items()}
+
+    @staticmethod
+    def _path_of(item):
+        return item if isinstance(item, str) else (item.get('path') if isinstance(item, dict) else None)
+
+    @classmethod
+    def _owner(cls, path, prefixes):
+        if not isinstance(path, str):
+            return None
+        best = ''
+        for prefix in prefixes:
+            if prefix and (path == prefix or path.startswith(prefix.rstrip('/') + '/')) and len(prefix) > len(best):
+                best = prefix
+        return best or None
+
+    def _split(self, request):
+        prefixes = [key for key in self.routes if key]
+        parts = {key: {} for key in self.routes}
+        any_routed = False
+        for key, value in request.items():
+            if key in self._ROUTE_KEYS and isinstance(value, list):
+                buckets = {route: [] for route in self.routes}
+                for item in value:
+                    owner = self._owner(self._path_of(item), prefixes) or self.primary_key
+                    buckets[owner].append(item)
+                for route, items in buckets.items():
+                    if items:
+                        parts[route][key] = items
+                        any_routed = True
+            elif isinstance(value, dict) and key in ('known', 'known_dirs'):
+                buckets = {route: {} for route in self.routes}
+                for path, sig in value.items():
+                    owner = self._owner(path, prefixes) or self.primary_key
+                    buckets[owner][path] = sig
+                for route, items in buckets.items():
+                    if items:
+                        parts[route][key] = items
+            else:
+                parts[self.primary_key][key] = value
+        if not any_routed and request.get('op') not in ('probe',):
+            return {self.primary_key: request}
+        out = {}
+        for route, body in parts.items():
+            if body and (any(k in body for k in self._ROUTE_KEYS) or body.get('op') == 'probe'):
+                out[route] = {**body, 'op': request.get('op')}
+        return out
+
+    def __enter__(self):
+        for client in self.clients.values():
+            client.__enter__()
+        return self
+
+    def __exit__(self, *args):
+        for client in reversed(list(self.clients.values())):
+            client.__exit__(*args)
+
+    def run(self, request, timeout=600):
+        split = self._split(request)
+        if len(split) == 1:
+            route = next(iter(split))
+            return self.clients[route].run(split[route], timeout=timeout)
+        merged = {}
+        for route, body in split.items():
+            result = self.clients[route].run(body, timeout=timeout)
+            if not isinstance(result, dict):
+                continue
+            for key, value in result.items():
+                if isinstance(value, list):
+                    merged.setdefault(key, []).extend(value)
+                elif isinstance(value, dict):
+                    merged.setdefault(key, {}).update(value)
+                elif key == 'checked_at':
+                    merged[key] = max(merged.get(key, 0), value)
+                else:
+                    merged[key] = value
+        return merged
+
+
+def _extra_ssh_routes(connection):
+    """Bind each extra SSH host to the download directory of the downloader on the same IP."""
+    from urllib.parse import urlparse
+    from collections import Counter
+    hosts = [h for h in (getattr(connection, 'extra_ssh_hosts', ()) or ()) if h.enabled and h.host]
+    if not hosts:
+        return None
+
+    def _bare_host(value):
+        text = (value or '').strip()
+        if '://' in text:
+            text = urlparse(text).hostname or text
+        return (text or '').split('/')[0].strip().lower()
+
+    dl_by_host = {}
+    for dl in (getattr(connection, 'extra_downloaders', ()) or ()):
+        if dl.enabled and dl.url:
+            dl_by_host[_bare_host(dl.url)] = dl.id
+    snap = state.snapshot or {}
+    torrents = snap.get('torrents', ()) if isinstance(snap, dict) else ()
+    routes = {'': (_primary_nas_client(connection), '')}
+    for host in hosts:
+        cid = dl_by_host.get(_bare_host(host.host))
+        prefixes = []
+        if cid:
+            paths = Counter(t.get('save_path') or t.get('content_path') for t in torrents
+                            if t.get('client_id') == cid and (t.get('save_path') or t.get('content_path')))
+            prefixes = [p for p, _ in paths.most_common(4)]
+        if cid and not prefixes:
+            prefixes = [m['from'] for m in (getattr(state.policy, 'path_maps', None) or []) if m.get('from')]
+        for prefix in prefixes:
+            target = mapped(prefix, state.policy)
+            client = _extra_nas_client(host)
+            routes[prefix] = (client, prefix)
+            if target and target != prefix:
+                routes[target] = (client, target)
+    return routes if len(routes) > 1 else None
+
+
+def _primary_nas_client(connection):
     if NASClient is not _DEFAULT_NAS_CLIENT or connection.ssh_fingerprint:
         return NASClient(connection)
     host, port = connection.ssh_host, connection.ssh_port
@@ -116,6 +243,38 @@ def nas_client(connection):
         connection.ssh_fingerprint = fp
 
     return NASClient(connection, on_trust=remember)
+
+
+def _extra_nas_client(host):
+    """NASClient for an extra SSH host; trusts its first key and stores it on that host."""
+    if NASClient is not _DEFAULT_NAS_CLIENT:
+        return NASClient(host.as_connection())
+
+    def remember(fp):
+        with state.lock:
+            for item in state.connection.extra_ssh_hosts:
+                if item.id == host.id and not item.fingerprint:
+                    item.fingerprint = fp
+                    host.fingerprint = fp
+                    save("connection.json", state.connection.public())
+        host.fingerprint = host.fingerprint or fp
+
+    return NASClient(host.as_connection(), on_trust=remember)
+
+
+def nas_client(connection):
+    routes = _extra_ssh_routes(connection)
+    if routes:
+        return _MultiNASClient(routes)
+    primary = state.connection
+    key = (connection.ssh_host, connection.ssh_port, connection.ssh_username)
+    if key != (primary.ssh_host, primary.ssh_port, primary.ssh_username):
+        for host in primary.extra_ssh_hosts:
+            if host.enabled and (host.host, host.port, host.username) == key:
+                if host.fingerprint:
+                    connection.ssh_fingerprint = host.fingerprint
+                return _extra_nas_client(host)
+    return _primary_nas_client(connection)
 
 
 def read(name, default):
@@ -1105,11 +1264,13 @@ def media_batch(value: MediaBatch):
 
 
 def downloader_client():
-    if not state.connection.qb_enabled and not state.connection.transmission_enabled:
+    extras = [dl for dl in (getattr(state.connection, 'extra_downloaders', None) or ())
+              if dl.enabled and dl.url]
+    if not state.connection.qb_enabled and not state.connection.transmission_enabled and not extras:
         if QBClient is not _DEFAULT_QB_CLIENT:
             return QBClient(state.connection)
         raise ValueError('请先添加至少一个下载器')
-    if state.connection.qb_enabled and not state.connection.transmission_enabled:
+    if state.connection.qb_enabled and not state.connection.transmission_enabled and not extras:
         return QBClient(state.connection)
     return DownloaderFleet(state.connection, qb_factory=QBClient, transmission_factory=TransmissionClient)
 

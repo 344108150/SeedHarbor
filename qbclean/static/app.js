@@ -4,7 +4,7 @@ const $$ = s => [...document.querySelectorAll(s)];
 const esc = s => String(s ?? '').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const number = n => Number(n || 0).toLocaleString('zh-CN');
 const bytes = n => {n=Number(n||0);if(n<1024)return `${number(n)} B`;if(n<1048576)return `${(n/1024).toFixed(1)} KiB`;if(n<1073741824)return `${(n/1048576).toFixed(1)} MiB`;if(n<1099511627776)return `${(n/1073741824).toFixed(2)} GiB`;return `${(n/1099511627776).toFixed(2)} TiB`;};
-const names={overview:'总览',sites:'全部站点','site-manager':'站点管理',crossseed:'多站做种',disk:'磁盘空间',client:'下载器管理',transfer:'转种迁移',settings:'目录与连接'};
+const names={overview:'总览',sites:'全部站点','site-manager':'站点管理',crossseed:'多站做种',disk:'磁盘空间',client:'下载器管理',transfer:'转种迁移',settings:'设置'};
 const groupNames={idle:'长期无传输',cumulative:'累计表现低',large:'大体积低回报',anomaly:'异常',exit:'整站清退'};
 let appReady=false,connectionConfig=null,catalogInfo=null;
 let token='', data=null, policy=null, page='overview', diskPage=1;
@@ -517,7 +517,7 @@ on('#disk-body','change',e=>{const p=e.target.dataset.orphan;if(p){e.target.chec
 on('#select-directory','click',()=>{if(!data?.disk_scanned||data.disk_errors.length)throw Error('请先完成无错误的磁盘扫描。');const dirs=groupFileDirectories(diskRows());modal('按目录勾选未关联文件',`<p class="muted">仅勾选当前类型和路径筛选结果中，该目录直属的未关联文件。已关联任务的文件不会被选中。</p><div class="table-scroll"><table><thead><tr><th>目录</th><th>文件</th><th>逻辑大小</th><th></th></tr></thead><tbody>${dirs.map(v=>`<tr><td class="path-cell">${esc(v.path)}</td><td>${v.count}</td><td>${bytes(v.size)}</td><td><button class="button small" data-dir="${esc(v.key)}">勾选</button></td></tr>`).join('')}</tbody></table></div>`);$$('[data-dir]').forEach(b=>b.addEventListener('click',()=>{let n=0;for(const f of diskRows())if(directoryKey(fileDirectory(f.path))===b.dataset.dir){orphans.add(f.path);n++;}renderDisk();renderSelection();b.textContent='已勾选 '+n+' 项';b.disabled=true;}));});
 on('#clear-selection','click',()=>{if(busy)return;selected.clear();orphans.clear();activePlan=null;renderSelection();renderDisk();});
 on('#connection-form','submit',e=>{e.preventDefault();return connectionAction(async()=>{await checkConnections(true);toast('连接已保存。');});});
-on('.connection-toolbar','click',e=>{const add=e.target.closest('[data-add-connection]');if(add)addConnection(add.dataset.addConnection);});
+// 旧版连接工具栏已由设置页设备列表替代
 on('#connection-form','click',e=>{
  const remove=e.target.closest('[data-remove-connection]');if(remove)return removeConnection(remove.dataset.removeConnection);
  const save=e.target.closest('[data-save-connection]');

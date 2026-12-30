@@ -217,11 +217,17 @@ class ClientSyncHub:
         self._tr_limits: dict = {'alt_enabled': False, 'dl_limit_kib': 0, 'up_limit_kib': 0}
         self._tr_id_to_hash: dict[int, str] = {}
 
+        # Extra qBittorrent instances (keyed by extra_downloaders[].id)
+        self._extra_states: dict[str, dict] = {}
+        self._extra_sigs: dict[str, tuple] = {}
+
         # Hot normalized snapshots (read under self._lock)
         self._qb_items: dict[str, dict] = {}
         self._tr_items: dict[str, dict] = {}
+        self._extra_items: dict[str, dict[str, dict]] = {}
         self._qb_client_meta: dict | None = None
         self._tr_client_meta: dict | None = None
+        self._extra_meta: dict[str, dict] = {}
         self._errors: list[str] = []
         self._synced_at = 0.0
 
@@ -235,7 +241,7 @@ class ClientSyncHub:
         self._load_warm_disk()
 
     def _config_hash(self, config) -> str:
-        raw = repr((self._qb_signature(config), self._tr_signature(config))).encode('utf-8')
+        raw = repr((self._qb_signature(config), self._tr_signature(config), self._extra_signatures(config))).encode('utf-8')
         return hashlib.sha256(raw).hexdigest()
 
     def _warm_cache_path(self):
@@ -255,8 +261,12 @@ class ClientSyncHub:
                 with self._lock:
                     self._qb_items = qb_items
                     self._tr_items = tr_items
+                    extra = obj.get('extra_items')
+                    self._extra_items = {k: v for k, v in extra.items() if isinstance(v, dict)} if isinstance(extra, dict) else {}
                     self._qb_client_meta = obj.get('qb_meta')
                     self._tr_client_meta = obj.get('tr_meta')
+                    extra_meta = obj.get('extra_meta')
+                    self._extra_meta = {k: v for k, v in extra_meta.items() if isinstance(v, dict)} if isinstance(extra_meta, dict) else {}
                     self._synced_at = float(obj.get('synced_at') or time.time())
                     self._warm_cfg_hash = str(obj.get('cfg_hash') or '')
         except Exception:
@@ -277,6 +287,8 @@ class ClientSyncHub:
                     'tr_meta': self._tr_client_meta,
                     'qb_items': self._qb_items,
                     'tr_items': self._tr_items,
+                    'extra_items': self._extra_items,
+                    'extra_meta': self._extra_meta,
                 }
             p = self._warm_cache_path()
             p.parent.mkdir(parents=True, exist_ok=True)
@@ -409,6 +421,97 @@ class ClientSyncHub:
                 }
                 return {}, meta, f'qBittorrent：{exc}'
 
+    def _extra_signatures(self, config):
+        out = {}
+        for dl in getattr(config, 'extra_downloaders', ()) or ():
+            if dl.enabled and dl.url and dl.kind != 'transmission':
+                out[dl.id] = (str(dl.url or ''), str(dl.username or ''), str(dl.password or ''))
+        return out
+
+    def _close_extra(self, cid):
+        st = self._extra_states.pop(cid, None)
+        if st and st.get('client') is not None:
+            try:
+                st['client'].close()
+            except Exception:
+                pass
+
+    def _normalize_extra_row(self, cid, label, raw_hash, row):
+        item = _normalize_qb_row(f'{cid}:{raw_hash}', row)
+        item['client_id'] = cid
+        item['downloader'] = label
+        item['raw_hash'] = raw_hash
+        return item
+
+    def _sync_extra(self, config, dl, force_full: bool = False):
+        cid = dl.id
+        label = (dl.name or '').strip() or cid
+        sig = (str(dl.url or ''), str(dl.username or ''), str(dl.password or ''))
+        self._extra_sigs[cid] = sig
+        for attempt in range(2):
+            try:
+                st = self._extra_states.get(cid)
+                if st is None or st.get('sig') != sig:
+                    self._close_extra(cid)
+                    st = {'client': None, 'rid': 0, 'raw': {}, 'server_state': {}, 'sig': sig}
+                    self._extra_states[cid] = st
+                if st['client'] is None:
+                    st['client'] = self._qb_factory()(dl.as_connection())
+                    st['client'].login()
+                    st['rid'] = 0
+                rid = 0 if force_full else st['rid']
+                payload = st['client'].get('sync/maindata', {'rid': rid}).json()
+                if not isinstance(payload, dict):
+                    raise RuntimeError('qBittorrent sync/maindata 响应格式错误')
+                st['rid'] = int(payload.get('rid') or 0)
+                srv_delta = payload.get('server_state') or {}
+                with self._lock:
+                    items = dict(self._extra_items.get(cid, {}))
+                if payload.get('full_update') or rid == 0:
+                    st['server_state'] = dict(srv_delta)
+                    raw_map = payload.get('torrents') or {}
+                    st['raw'] = {str(k).lower(): dict(v) for k, v in raw_map.items() if isinstance(v, dict)}
+                    items = {f'{cid}:{h}': self._normalize_extra_row(cid, label, h, v)
+                             for h, v in st['raw'].items()}
+                else:
+                    st['server_state'].update(srv_delta)
+                    for rem in (payload.get('torrents_removed') or ()):
+                        rh = str(rem).lower()
+                        st['raw'].pop(rh, None)
+                        items.pop(f'{cid}:{rh}', None)
+                    for raw_h, delta in (payload.get('torrents') or {}).items():
+                        if not isinstance(delta, dict):
+                            continue
+                        h = str(raw_h).lower()
+                        cur = st['raw'].get(h)
+                        if cur is None:
+                            st['raw'][h] = dict(delta)
+                        else:
+                            cur.update(delta)
+                        items[f'{cid}:{h}'] = self._normalize_extra_row(cid, label, h, st['raw'][h])
+                c_up = sum(x['upspeed'] for x in items.values())
+                c_dl = sum(x['dlspeed'] for x in items.values())
+                lim = {
+                    'alt_enabled': bool(st['server_state'].get('use_alt_speed_limits')),
+                    'dl_limit_kib': int(st['server_state'].get('dl_rate_limit') or 0) // 1024,
+                    'up_limit_kib': int(st['server_state'].get('up_rate_limit') or 0) // 1024,
+                }
+                meta = {
+                    'id': cid, 'name': label, 'kind': 'qb', 'online': True,
+                    'count': len(items), 'upspeed': c_up, 'dlspeed': c_dl,
+                    'alt_speed': lim['alt_enabled'], 'limits': lim,
+                }
+                return items, meta, None
+            except Exception as exc:
+                self._close_extra(cid)
+                if attempt == 0:
+                    continue
+                meta = {
+                    'id': cid, 'name': label, 'kind': 'qb', 'online': False,
+                    'count': 0, 'upspeed': 0, 'dlspeed': 0, 'alt_speed': False, 'error': str(exc),
+                }
+                return {}, meta, f'{label}：{exc}'
+
     def _sync_tr(self, config, force_full: bool = False):
         sig = self._tr_signature(config)
         if not config.transmission_enabled or not config.transmission_url:
@@ -499,14 +602,27 @@ class ClientSyncHub:
             pool = self._get_pool()
             f_qb = pool.submit(self._sync_qb, config, force_full)
             f_tr = pool.submit(self._sync_tr, config, force_full)
+            extras = [dl for dl in (getattr(config, 'extra_downloaders', ()) or ())
+                      if dl.enabled and dl.url and dl.kind != 'transmission']
+            f_extras = [(dl, pool.submit(self._sync_extra, config, dl, force_full)) for dl in extras]
             qb_items, qb_meta, qb_err = f_qb.result()
             tr_items, tr_meta, tr_err = f_tr.result()
             errors = [e for e in (qb_err, tr_err) if e]
+            extra_items, extra_meta = {}, {}
+            for dl, fut in f_extras:
+                items, meta, err = fut.result()
+                extra_items[dl.id] = items
+                if meta is not None:
+                    extra_meta[dl.id] = meta
+                if err:
+                    errors.append(err)
             with self._lock:
                 self._qb_items = qb_items
                 self._tr_items = tr_items
+                self._extra_items = extra_items
                 self._qb_client_meta = qb_meta
                 self._tr_client_meta = tr_meta
+                self._extra_meta = extra_meta
                 self._errors = errors
                 self._synced_at = time.time()
                 self._warm_cfg_hash = self._config_hash(config)
@@ -540,6 +656,8 @@ class ClientSyncHub:
         with self._sync_lock:
             self._close_qb()
             self._close_tr()
+            for cid in list(self._extra_states):
+                self._close_extra(cid)
             pool, self._pool = self._pool, None
         if pool is not None:
             try:
@@ -566,7 +684,8 @@ class ClientSyncHub:
                 st = current_state_fn()
                 with st.lock:
                     cfg = st.connection.model_copy(deep=True)
-                if (cfg.qb_enabled and cfg.qb_url) or (cfg.transmission_enabled and cfg.transmission_url):
+                has_extra = any(dl.enabled and dl.url for dl in (getattr(cfg, 'extra_downloaders', ()) or ()))
+                if (cfg.qb_enabled and cfg.qb_url) or (cfg.transmission_enabled and cfg.transmission_url) or has_extra:
                     self._last_config = cfg
                     self._last_access = time.monotonic()
                     self._ensure_poller()
@@ -586,7 +705,8 @@ class ClientSyncHub:
                 self._qb_sig = cur_qb_sig
                 self._tr_sig = cur_tr_sig
                 return
-        sig_changed = (cur_qb_sig != self._qb_sig or cur_tr_sig != self._tr_sig)
+        cur_extra_sigs = self._extra_signatures(config)
+        sig_changed = (cur_qb_sig != self._qb_sig or cur_tr_sig != self._tr_sig or cur_extra_sigs != self._extra_sigs)
         if force or sig_changed or self._synced_at == 0.0:
             self.sync_now(config, force_full=force)
 
@@ -594,11 +714,16 @@ class ClientSyncHub:
         with self._lock:
             target = self._qb_items.get(target_hash) or self._tr_items.get(target_hash)
             if not target:
+                for extra_pool in self._extra_items.values():
+                    target = extra_pool.get(target_hash)
+                    if target:
+                        break
+            if not target:
                 return []
             t_name = target['name']
             t_size = target['size']
             out = []
-            for pool in (self._qb_items, self._tr_items):
+            for pool in (self._qb_items, self._tr_items, *self._extra_items.values()):
                 for item in pool.values():
                     if item['hash'] != target_hash and item['name'] == t_name and item['size'] == t_size:
                         out.append(item)
@@ -627,7 +752,7 @@ class ClientSyncHub:
         tr_label = (getattr(config, 'transmission_name', '') or '').strip() or 'Transmission'
         with self._lock:
             clients = []
-            for c in (self._qb_client_meta, self._tr_client_meta):
+            for c in (self._qb_client_meta, self._tr_client_meta, *self._extra_meta.values()):
                 if c is None:
                     continue
                 item = dict(c)
@@ -642,8 +767,11 @@ class ClientSyncHub:
                 base_rows = list(self._qb_items.values())
             elif want == 'transmission':
                 base_rows = list(self._tr_items.values())
+            elif want in self._extra_items:
+                base_rows = list(self._extra_items[want].values())
             else:
-                base_rows = list(self._qb_items.values()) + list(self._tr_items.values())
+                base_rows = (list(self._qb_items.values()) + list(self._tr_items.values())
+                             + [row for pool in self._extra_items.values() for row in pool.values()])
 
         # Single-pass facet + summary aggregation over base_rows
         st_counts = {
@@ -803,7 +931,7 @@ class ClientSyncHub:
         tr_label = (getattr(config, 'transmission_name', '') or '').strip() or 'Transmission'
         with self._lock:
             clients = []
-            for c in (self._qb_client_meta, self._tr_client_meta):
+            for c in (self._qb_client_meta, self._tr_client_meta, *self._extra_meta.values()):
                 if c is None:
                     continue
                 item = dict(c)
@@ -812,7 +940,8 @@ class ClientSyncHub:
                 elif item.get('id') == 'transmission':
                     item['name'] = tr_label
                 clients.append(item)
-            all_rows = list(self._qb_items.values()) + list(self._tr_items.values())
+            all_rows = (list(self._qb_items.values()) + list(self._tr_items.values())
+                        + [row for pool in self._extra_items.values() for row in pool.values()])
         return {
             'total': len(all_rows),
             'seeding': sum(1 for x in all_rows if x['bucket'] == 'seeding'),

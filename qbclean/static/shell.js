@@ -285,13 +285,15 @@ function initShell(){
  initExtraConnectionEvents();
 }
 
-// Multi-Downloader & Multi-SSH Host Management
+// Device manager: unified downloader + SSH host lists in settings
 let extraDlDraft=[],extraSshDraft=[];
+let deviceEditing=null;
 
 function renderExtraConnections(connection){
  extraDlDraft=(connection?.extra_downloaders||[]).map(d=>({...d,password:''}));
  extraSshDraft=(connection?.extra_ssh_hosts||[]).map(h=>({...h,password:''}));
- drawExtraConnectionCards();
+ deviceEditing=null;
+ renderDeviceLists();
 }
 
 function nextExtraId(prefix,list){
@@ -301,48 +303,152 @@ function nextExtraId(prefix,list){
  return `${prefix}-${n}`;
 }
 
-function drawExtraConnectionCards(){
- const box=$('#extra-connection-cards');if(!box)return;
- const dlHtml=extraDlDraft.map((d,idx)=>`<article class="panel connection-card" data-extra-dl="${idx}">
-  <div class="connection-card-heading"><span class="service-icon ${d.kind==='transmission'?'tr':'qb'}"><svg class="ui-icon" aria-hidden="true"><use href="/static/icons.svg#${d.kind==='transmission'?'dl-tr':'dl-qb'}"></use></svg></span><div><h2 data-extra-dl-title>${esc(d.name||(d.kind==='transmission'?'Transmission':'qBittorrent')+' · '+d.id)}</h2><span class="settings-status">${d.enabled?'已启用':'已停用'}</span></div><button type="button" class="text-button connection-remove" data-remove-extra-dl="${idx}">移除</button></div>
-  <div class="form-grid">
-   <label>显示名称<input data-dl-field="name" value="${esc(d.name||'')}" placeholder="例如：客厅 qB / 盒子 TR"></label>
-   <label class="switch-label host-toggle"><input type="checkbox" data-dl-field="enabled" ${d.enabled?'checked':''}>参与同步与统计</label>
-   <label class="wide">管理地址<input data-dl-field="url" type="url" value="${esc(d.url||'')}" placeholder="${d.kind==='transmission'?'http://NAS:9091/transmission/rpc':'http://NAS:8080'}"></label>
-   <label>用户名<input data-dl-field="username" value="${esc(d.username||'')}" placeholder="免登录时留空"></label>
-   <label>密码<input data-dl-field="password" type="password" value="${esc(d.password||'')}" placeholder="留空保留当前密码"></label>
+function formFields(){const f=$('#connection-form');return f?f.elements:null;}
+function formVal(name){const f=formFields();return f&&f[name]?String(f[name].value||''):'';}
+function setFormVal(name,value){const f=formFields();if(f&&f[name])f[name].value=value;}
+
+function dlRows(){
+ const f=formFields(),rows=[];
+ if(!f)return rows;
+ if(f.qb_enabled?.checked)rows.push({rid:'qb',kind:'qb',extra:false,label:'默认 qBittorrent',name:formVal('qb_name'),url:formVal('qb_url'),username:formVal('qb_username'),enabled:true});
+ if(f.transmission_enabled?.checked)rows.push({rid:'transmission',kind:'transmission',extra:false,label:'默认 Transmission',name:formVal('transmission_name'),url:formVal('transmission_url'),username:formVal('transmission_username'),enabled:true});
+ for(const d of extraDlDraft)rows.push({rid:'extra:dl:'+d.id,id:d.id,kind:d.kind==='transmission'?'transmission':'qb',extra:true,label:'',name:d.name||'',url:d.url||'',username:d.username||'',enabled:Boolean(d.enabled)});
+ return rows;
+}
+
+function sshRows(){
+ const f=formFields(),rows=[];
+ if(!f)return rows;
+ if(f.ssh_enabled?.checked)rows.push({rid:'nas',extra:false,label:'主扫描主机',name:formVal('ssh_name'),host:formVal('ssh_host'),port:formVal('ssh_port')||'22',username:formVal('ssh_username'),key:formVal('ssh_key'),enabled:true});
+ for(const h of extraSshDraft)rows.push({rid:'extra:ssh:'+h.id,id:h.id,extra:true,label:'额外主机',name:h.name||'',host:h.host||'',port:String(h.port||22),username:h.username||'',key:h.key||'',enabled:Boolean(h.enabled)});
+ return rows;
+}
+
+function deviceIcon(kind){
+ return kind==='transmission'?'dl-tr':kind==='qb'?'dl-qb':'server';
+}
+function deviceIconClass(kind){return kind==='transmission'?'tr':kind==='qb'?'qb':'nas';}
+function deviceKindLabel(row,kind){return kind==='ssh'?'SSH 主机':kind==='transmission'?'Transmission':'qBittorrent';}
+
+function deviceSummary(row,kind){
+ const title=row.name||(kind==='transmission'?'Transmission':kind==='qb'?'qBittorrent':'SSH 主机');
+ const addr=kind==='ssh'?`${row.host||'未填写主机'}${row.port?':'+row.port:''}`:(row.url||'未填写管理地址');
+ const meta=[addr,row.username?`用户 ${row.username}`:''].filter(Boolean).join(' · ');
+ const flags=row.extra
+  ?`<span class="device-flag ${row.enabled?'on':'off'}">${row.enabled?'已启用':'已停用'}</span>`
+  :`<span class="settings-status" data-device-status="${row.rid}">未检查</span>`;
+ return `<div class="dev-summary">
+  <span class="service-icon ${deviceIconClass(kind)}"><svg class="ui-icon" aria-hidden="true"><use href="/static/icons.svg#${deviceIcon(kind)}"></use></svg></span>
+  <div class="dev-main">
+   <div class="dev-title"><strong>${esc(title)}</strong><span class="dev-kind">${kind==='ssh'?(row.extra?'SSH · 额外主机':'SSH · 主扫描主机'):deviceKindLabel(row,kind)+(row.extra?'':' · 默认')}</span>${flags}</div>
+   <div class="dev-sub">${esc(meta)}</div>
   </div>
-  <div class="connection-card-actions"><button type="button" class="button primary" data-save-extra>保存</button><button type="button" class="button secondary" data-test-extra-dl="${idx}">测试连接</button></div>
- </article>`).join('');
- const sshHtml=extraSshDraft.map((h,idx)=>`<article class="panel connection-card" data-extra-ssh="${idx}">
-  <div class="connection-card-heading"><span class="service-icon nas"><svg class="ui-icon" aria-hidden="true"><use href="/static/icons.svg#server"></use></svg></span><div><h2 data-extra-ssh-title>${esc(h.name||'SSH 主机 · '+h.id)}</h2><span class="settings-status">${h.enabled?'已保存':'已停用'}</span></div><button type="button" class="text-button connection-remove" data-remove-extra-ssh="${idx}">移除</button></div>
-  <div class="form-grid">
-   <label>主机名称<input data-ssh-field="name" value="${esc(h.name||'')}" placeholder="例如：备用 NAS / 矿渣主机"></label>
-   <label class="switch-label host-toggle"><input type="checkbox" data-ssh-field="enabled" ${h.enabled?'checked':''}>启用</label>
-   <label>主机<input data-ssh-field="host" value="${esc(h.host||'')}" placeholder="IP 或主机名"></label>
-   <label>端口<input data-ssh-field="port" type="number" min="1" max="65535" value="${esc(h.port||22)}"></label>
-   <label>用户名<input data-ssh-field="username" value="${esc(h.username||'')}"></label>
-   <label>密码<input data-ssh-field="password" type="password" value="${esc(h.password||'')}" placeholder="留空保留当前密码"></label>
+  <div class="dev-row-actions">
+   <button type="button" class="button secondary small" data-dev-action="edit" data-dev-key="${esc(row.rid)}">编辑</button>
+   <button type="button" class="text-button" data-dev-action="remove" data-dev-key="${esc(row.rid)}">移除</button>
   </div>
-  <div class="connection-card-actions"><button type="button" class="button primary" data-save-extra>保存</button><button type="button" class="button secondary" data-test-extra-ssh="${idx}">测试 SSH</button><button type="button" class="text-button" data-promote-extra-ssh="${idx}">设为主扫描 NAS</button></div>
- </article>`).join('');
- box.innerHTML=(dlHtml+sshHtml)||'<p class="muted extra-host-empty">暂无额外的下载器或 SSH 主机。</p>';
+ </div>`;
+}
+
+function dlEditor(row,kind){
+ const isExtra=row.extra;
+ const src=isExtra?extraDlDraft.find(d=>d.id===row.id):null;
+ const v=(field)=>{
+  if(isExtra)return src?src[field]??'':'';
+  const name=kind==='transmission'?`transmission_${field}`:`qb_${field}`;
+  return field==='password'?'':formVal(name);
+ };
+ return `<div class="dev-editor" data-dev-editor="${esc(row.rid)}">
+  <div class="form-grid">
+   <label>显示名称<input data-dev-field="name" value="${esc(v('name'))}" placeholder="${kind==='transmission'?'例如：盒子 TR':'例如：客厅 qB'}"></label>
+   ${isExtra?`<label class="switch-label dev-toggle"><input type="checkbox" data-dev-field="enabled" ${row.enabled?'checked':''}>参与同步与统计</label>`:''}
+   <label class="wide">管理地址<input data-dev-field="url" type="url" value="${esc(v('url'))}" placeholder="${kind==='transmission'?'http://NAS:9091/transmission/rpc':'http://NAS:8080'}"></label>
+   <label>用户名<input data-dev-field="username" value="${esc(v('username'))}" placeholder="免登录时留空" autocomplete="off"></label>
+   <label>密码<input data-dev-field="password" type="password" value="" placeholder="留空保留当前密码" autocomplete="new-password"></label>
+  </div>
+  <div class="dev-row-actions">
+   <button type="button" class="button primary small" data-dev-action="save" data-dev-key="${esc(row.rid)}">保存</button>
+   <button type="button" class="button secondary small" data-dev-action="test" data-dev-key="${esc(row.rid)}">保存并测试</button>
+   <button type="button" class="text-button" data-dev-action="close" data-dev-key="${esc(row.rid)}">取消</button>
+   <span class="muted dev-result" data-dev-result></span>
+  </div>
+ </div>`;
+}
+
+function sshEditor(row){
+ const isExtra=row.extra;
+ const src=isExtra?extraSshDraft.find(h=>h.id===row.id):null;
+ const v=(field)=>{
+  if(isExtra)return src?src[field]??'':'';
+  if(field==='port')return formVal('ssh_port')||'22';
+  if(field==='python')return formVal('ssh_python')||'auto';
+  if(field==='fingerprint')return formVal('ssh_fingerprint');
+  if(field==='password')return '';
+  return formVal('ssh_'+field);
+ };
+ const fp=isExtra?String(src?.fingerprint||''):formVal('ssh_fingerprint');
+ return `<div class="dev-editor" data-dev-editor="${esc(row.rid)}">
+  <div class="form-grid">
+   <label>设备名称<input data-dev-field="name" value="${esc(v('name'))}" placeholder="例如：主力 NAS / 美国大盘鸡 SSH"></label>
+   ${isExtra?`<label class="switch-label dev-toggle"><input type="checkbox" data-dev-field="enabled" ${row.enabled?'checked':''}>启用</label>`:''}
+   <label>主机<input data-dev-field="host" value="${esc(v('host'))}" placeholder="IP 或主机名，例如 192.168.1.10"></label>
+   <label>端口<input data-dev-field="port" type="number" min="1" max="65535" value="${esc(v('port'))}"></label>
+   <label>用户名<input data-dev-field="username" value="${esc(v('username'))}" autocomplete="off"></label>
+   <label>远程 Python<select data-dev-field="python"><option value="auto" ${v('python')==='auto'?'selected':''}>自动检测（推荐）</option><option value="python3" ${v('python')==='python3'?'selected':''}>python3 · Linux / macOS</option><option value="python" ${v('python')==='python'?'selected':''}>python · Windows</option><option value="py -3" ${v('python')==='py -3'?'selected':''}>py -3 · Windows</option></select></label>
+   <label class="wide">私钥路径<input data-dev-field="key" value="${esc(v('key'))}" placeholder="留空使用密码或默认密钥 ~/.ssh/id_rsa 与 ssh-agent"></label>
+   <label>密码<input data-dev-field="password" type="password" value="" placeholder="密钥登录请留空" autocomplete="new-password"></label>
+   ${isExtra?`<label class="wide">主机指纹<input data-dev-field="fingerprint" value="${esc(fp)}" placeholder="首次成功连接后自动记录"></label>`:''}
+  </div>
+  ${!isExtra?`<div class="dev-fp-row"><span class="muted">${fp?'已信任主机指纹：'+esc(fp):'首次连接时自动记录主机指纹'}</span>${fp?`<button type="button" class="text-button" data-dev-action="reset-fp">重置指纹</button>`:''}</div>`:''}
+  <div class="dev-row-actions">
+   <button type="button" class="button primary small" data-dev-action="save" data-dev-key="${esc(row.rid)}">保存</button>
+   <button type="button" class="button secondary small" data-dev-action="test" data-dev-key="${esc(row.rid)}">保存并测试 SSH</button>
+   ${isExtra?`<button type="button" class="text-button" data-dev-action="promote" data-dev-key="${esc(row.rid)}">设为主扫描主机</button>`:''}
+   <button type="button" class="text-button" data-dev-action="close" data-dev-key="${esc(row.rid)}">取消</button>
+   <span class="muted dev-result" data-dev-result></span>
+  </div>
+ </div>`;
+}
+
+function deviceRowHtml(row,kind){
+ const editing=deviceEditing===row.rid;
+ return `<article class="dev-row${editing?' editing':''}" data-device-key="${esc(row.rid)}" data-device-kind="${kind}">
+  ${deviceSummary(row,kind)}
+  ${editing?(kind==='ssh'?sshEditor(row):dlEditor(row,kind)):''}
+ </article>`;
+}
+
+function renderDeviceLists(){
+ const dls=dlRows(),hosts=sshRows();
+ const dlBox=$('#device-list-downloaders'),hostBox=$('#device-list-hosts');
+ if(dlBox){
+  dlBox.innerHTML=dls.map(r=>deviceRowHtml(r,r.kind)).join('');
+  $('#device-empty-downloaders')?.classList.toggle('hidden',dls.length>0);
+ }
+ if(hostBox){
+  hostBox.innerHTML=hosts.map(r=>deviceRowHtml(r,'ssh')).join('');
+  $('#device-empty-hosts')?.classList.toggle('hidden',hosts.length>0);
+ }
+ syncDraftsFromDom();
  if(typeof renderConnectionHealth==='function')renderConnectionHealth();
 }
 
 function syncDraftsFromDom(){
- for(const card of $$('#extra-connection-cards [data-extra-dl]')){
-  const idx=Number(card.dataset.extraDl),d=extraDlDraft[idx];if(!d)continue;
-  for(const el of card.querySelectorAll('[data-dl-field]')){
-   const f=el.dataset.dlField;
-   d[f]=el.type==='checkbox'?el.checked:el.value.trim();
+ const card=$('.dev-row.editing');
+ if(!card)return;
+ const key=card.dataset.deviceKey||'';
+ const kind=card.dataset.deviceKind;
+ if(kind!=='ssh'){
+  const src=extraDlDraft.find(d=>'extra:dl:'+d.id===key);if(!src)return;
+  for(const el of card.querySelectorAll('[data-dev-field]')){
+   const f=el.dataset.devField;
+   src[f]=el.type==='checkbox'?el.checked:el.value.trim();
   }
- }
- for(const card of $$('#extra-connection-cards [data-extra-ssh]')){
-  const idx=Number(card.dataset.extraSsh),h=extraSshDraft[idx];if(!h)continue;
-  for(const el of card.querySelectorAll('[data-ssh-field]')){
-   const f=el.dataset.sshField;
-   h[f]=el.type==='checkbox'?el.checked:f==='port'?Number(el.value||22):el.value.trim();
+ }else{
+  const src=extraSshDraft.find(h=>'extra:ssh:'+h.id===key);if(!src)return;
+  for(const el of card.querySelectorAll('[data-dev-field]')){
+   const f=el.dataset.devField;
+   src[f]=el.type==='checkbox'?el.checked:f==='port'?Number(el.value||22):el.value.trim();
   }
  }
 }
@@ -355,74 +461,158 @@ function collectExtraConnections(){
  };
 }
 
-function initExtraConnectionEvents(){
- on('#connection-form','input',e=>{
-  if(e.target.matches('[name="qb_name"],[name="transmission_name"],[name="ssh_name"]')){
-   if(typeof syncConnectionCardTitles==='function')syncConnectionCardTitles();
-   if(typeof renderConnectionHealth==='function')renderConnectionHealth();
-  }else if(e.target.matches('[data-dl-field="name"],[data-ssh-field="name"]')){
-   syncDraftsFromDom();
-   const card=e.target.closest('.connection-card');
-   const h2=card?.querySelector('[data-extra-dl-title],[data-extra-ssh-title]');
-   if(h2)h2.textContent=e.target.value.trim()||h2.textContent;
-   if(typeof renderConnectionHealth==='function')renderConnectionHealth();
-  }
- });
- on('.extra-connections-block','click',e=>{
-  const add=e.target.closest('[data-add-extra]');
-  if(add){
-   syncDraftsFromDom();
-   const kind=add.dataset.addExtra;
-   if(kind==='ssh'){
-    const id=nextExtraId('nas',extraSshDraft);
-    extraSshDraft.push({id,name:`SSH 主机 ${extraSshDraft.length+2}`,enabled:true,host:'',port:22,username:'',password:'',key:'',fingerprint:'',python:'auto'});
+function commitEditor(key,kind){
+ const card=$('.dev-row.editing');if(!card)return;
+ const values={};
+ for(const el of card.querySelectorAll('[data-dev-field]')){
+  const f=el.dataset.devField;
+  values[f]=el.type==='checkbox'?el.checked:el.value.trim();
+ }
+ const isExtraDl=kind!=='ssh'&&key.startsWith('extra:dl:');
+ const isExtraSsh=kind==='ssh'&&key.startsWith('extra:ssh:');
+ if(isExtraDl){
+  const src=extraDlDraft.find(d=>'extra:dl:'+d.id===key);if(src)Object.assign(src,values,{enabled:Boolean(values.enabled)});
+ }else if(isExtraSsh){
+  const src=extraSshDraft.find(h=>'extra:ssh:'+h.id===key);
+  if(src)Object.assign(src,values,{enabled:Boolean(values.enabled),port:Number(values.port||22),python:values.python||'auto'});
+ }else if(kind==='ssh'){
+  setFormVal('ssh_name',values.name||'');setFormVal('ssh_host',values.host||'');setFormVal('ssh_port',String(Number(values.port||22)));
+  setFormVal('ssh_username',values.username||'');setFormVal('ssh_key',values.key||'');setFormVal('ssh_python',values.python||'auto');
+  if(values.password)setFormVal('ssh_password',values.password);
+ }else{
+  const prefix=kind==='transmission'?'transmission_':'qb_';
+  setFormVal(prefix+'name',values.name||'');setFormVal(prefix+'url',values.url||'');setFormVal(prefix+'username',values.username||'');
+  if(values.password)setFormVal(prefix+'password',values.password);
+ }
+}
+function showDeviceResult(message,ok=true){
+ const box=$('#device-live-result');
+ if(box){box.classList.remove('hidden');box.textContent=message;box.dataset.state=ok?'ok':'error';}
+ toast(message);
+}
+
+async function runDeviceSave(key,kind,{afterTest=false}={}){
+ if(typeof connectionAction!=='function')return;
+ commitEditor(key,kind);
+ const primaryKey=key==='qb'?'qb':key==='transmission'?'transmission':key==='nas'?'nas':'';
+ deviceEditing=null;
+ const extraDlId=key.startsWith('extra:dl:')?key.slice(9):'';
+ const extraSshId=key.startsWith('extra:ssh:')?key.slice(10):'';
+ try{
+  await connectionAction(async()=>{
+   if(afterTest){
+    if(extraDlId){
+     const r=await api('connection/test-extra',{id:extraDlId});
+     showDeviceResult(`连接成功：${(extraDlDraft.find(d=>d.id===extraDlId)?.name)||extraDlId}（${r.version}）`);
+    }else if(extraSshId){
+     const r=await api('ssh/test?host_id='+encodeURIComponent(extraSshId),{});
+     showDeviceResult(`SSH 连接成功：${(extraSshDraft.find(h=>h.id===extraSshId)?.name)||extraSshId}（${r.system||r.platform||'OK'}）`);
+    }else if(key==='nas'){
+     const r=await api('ssh/test',{});
+     if(r.fingerprint){setFormVal('ssh_fingerprint',r.fingerprint);if(typeof connectionConfig!=='undefined'&&connectionConfig)connectionConfig.ssh_fingerprint=r.fingerprint;}
+     if(typeof checkConnections==='function')await checkConnections(true,'nas');
+     showDeviceResult(`SSH 连接成功：${r.hostname||''} · Python ${r.python||''}`);
+    }else if(key==='qb'||key==='transmission'){
+     if(typeof checkConnections==='function')await checkConnections(true,kind);
+     const h=typeof connectionHealth!=='undefined'?connectionHealth?.[kind]:null;
+     showDeviceResult(`${kind==='qb'?'qBittorrent':'Transmission'}：${h?.detail||h?.status||'已测试'}`);
+    }
    }else{
-    const id=nextExtraId(kind==='transmission'?'tr':'qb',extraDlDraft);
-    extraDlDraft.push({id,kind,name:`${kind==='transmission'?'Transmission':'qBittorrent'} ${extraDlDraft.length+2}`,enabled:true,url:'',username:'',password:''});
+    if(typeof checkConnections==='function')await checkConnections(true,primaryKey||undefined);
+    showDeviceResult('已保存。');
    }
-   drawExtraConnectionCards();
-   return;
-  }
-  const rmDl=e.target.closest('[data-remove-extra-dl]');
-  if(rmDl){syncDraftsFromDom();extraDlDraft.splice(Number(rmDl.dataset.removeExtraDl),1);drawExtraConnectionCards();return connectionAction(async()=>toast('已移除扩展下载器。'));}
-  const rmSsh=e.target.closest('[data-remove-extra-ssh]');
-  if(rmSsh){syncDraftsFromDom();extraSshDraft.splice(Number(rmSsh.dataset.removeExtraSsh),1);drawExtraConnectionCards();return connectionAction(async()=>toast('已移除扩展 SSH 主机。'));}
-  if(e.target.closest('[data-save-extra]'))return connectionAction(async()=>toast('扩展连接已保存。'));
-  const testDl=e.target.closest('[data-test-extra-dl]');
-  if(testDl){
-   const idx=Number(testDl.dataset.testExtraDl);
-   return connectionAction(async()=>{
-    const d=extraDlDraft[idx];
-    const r=await api('connection/test-extra',{id:d.id});
-    toast(`连接成功：${d.name||d.id}（${r.version}）`);
-   });
-  }
-  const testSsh=e.target.closest('[data-test-extra-ssh]');
-  if(testSsh){
-   const idx=Number(testSsh.dataset.testExtraSsh);
-   return connectionAction(async()=>{
-    const h=extraSshDraft[idx];
-    const r=await api('ssh/test?host_id='+encodeURIComponent(h.id),{});
-    toast(`SSH 连接成功：${h.name||h.host}（${r.system||r.platform||'OK'}）`);
-   });
-  }
-  const promote=e.target.closest('[data-promote-extra-ssh]');
-  if(promote){
-   syncDraftsFromDom();
-   const h=extraSshDraft[Number(promote.dataset.promoteExtraSsh)];
-   const form=$('#connection-form');
-   if(h&&form){
-    form.elements.ssh_enabled.checked=true;
-    form.elements.ssh_host.value=h.host||'';
-    form.elements.ssh_port.value=String(h.port||22);
-    form.elements.ssh_username.value=h.username||'';
-    if(h.password)form.elements.ssh_password.value=h.password;
-    form.elements.ssh_fingerprint.value=h.fingerprint||'';
-    renderConnectionOptions();
-    return connectionAction(async()=>toast(`已将「${h.name||h.host}」设为主扫描 NAS。`));
+   if(typeof renderDeviceLists==='function')renderDeviceLists();
+  },primaryKey);
+ }catch(err){
+  deviceEditing=key;
+  renderDeviceLists();
+  showDeviceResult('操作失败：'+(err?.message||err),false);
+ }
+}
+
+function initExtraConnectionEvents(){
+ const pane=document.querySelector('[data-settings-pane="connection"]');
+ if(pane){
+  pane.addEventListener('click',e=>{
+   const add=e.target.closest('[data-add-device]');
+   if(add){
+    syncDraftsFromDom();
+    const kind=add.dataset.addDevice;
+    if(kind==='ssh'){
+     const id=nextExtraId('nas',extraSshDraft);
+     extraSshDraft.push({id,name:'',enabled:true,host:'',port:22,username:'',password:'',key:'',fingerprint:'',python:'auto'});
+     deviceEditing='extra:ssh:'+id;
+    }else{
+     const id=nextExtraId(kind==='transmission'?'tr':'qb',extraDlDraft);
+     extraDlDraft.push({id,kind,name:'',enabled:true,url:'',username:'',password:''});
+     deviceEditing='extra:dl:'+id;
+    }
+    renderDeviceLists();
+    const editing=document.querySelector('.dev-row.editing');
+    editing?.scrollIntoView({block:'nearest',behavior:'smooth'});
+    editing?.querySelector('[data-dev-field="name"]')?.focus();
+    return;
    }
-  }
- });
+   const actionBtn=e.target.closest('[data-dev-action]');
+   if(actionBtn){
+    const action=actionBtn.dataset.devAction,key=actionBtn.dataset.devKey||'';
+    const card=actionBtn.closest('.dev-row');
+    const kind=card?.dataset.deviceKind||'';
+    if(action==='edit'){syncDraftsFromDom();deviceEditing=key;renderDeviceLists();return;}
+    if(action==='close'){deviceEditing=null;renderDeviceLists();return;}
+    if(action==='save'){runDeviceSave(key,kind,{afterTest:false});return;}
+    if(action==='test'){runDeviceSave(key,kind,{afterTest:true});return;}
+    if(action==='remove'){
+     if(key.startsWith('extra:dl:')){
+      syncDraftsFromDom();
+      const id=key.slice(9);
+      extraDlDraft=extraDlDraft.filter(d=>d.id!==id);
+      deviceEditing=null;renderDeviceLists();
+      if(typeof connectionAction==='function')connectionAction(async()=>{showDeviceResult('已移除下载器。');});
+     }else if(key.startsWith('extra:ssh:')){
+      syncDraftsFromDom();
+      const id=key.slice(10);
+      extraSshDraft=extraSshDraft.filter(h=>h.id!==id);
+      deviceEditing=null;renderDeviceLists();
+      if(typeof connectionAction==='function')connectionAction(async()=>{showDeviceResult('已移除 SSH 主机。');});
+     }else if(typeof removeConnection==='function'){
+      deviceEditing=null;removeConnection(key==='transmission'?'transmission':key==='nas'?'nas':'qb');
+     }
+     return;
+    }
+    if(action==='promote'){
+     syncDraftsFromDom();
+     const id=key.slice(10);
+     const src=extraSshDraft.find(h=>h.id===id);
+     if(src){
+      const f=formFields();
+      if(f&&f.ssh_enabled)f.ssh_enabled.checked=true;
+      setFormVal('ssh_name',src.name||'');setFormVal('ssh_host',src.host||'');setFormVal('ssh_port',String(src.port||22));
+      setFormVal('ssh_username',src.username||'');setFormVal('ssh_key',src.key||'');setFormVal('ssh_python',src.python||'auto');
+      setFormVal('ssh_fingerprint',src.fingerprint||'');
+      if(src.password)setFormVal('ssh_password',src.password);
+      extraSshDraft=extraSshDraft.filter(h=>h.id!==id);
+      deviceEditing=null;renderDeviceLists();
+      if(typeof connectionAction==='function')connectionAction(async()=>{showDeviceResult('已设为主扫描主机。');});
+     }
+     return;
+    }
+    if(action==='reset-fp'){
+     (async()=>{
+      try{
+       const res=await api('ssh/reset-fingerprint',{});
+       if(res?.connection){setFormVal('ssh_fingerprint','');if(typeof connectionConfig!=='undefined')connectionConfig=res.connection;}
+       showDeviceResult('已重置主机指纹，下次连接会重新记录。');
+       renderDeviceLists();
+      }catch(err){showDeviceResult('重置失败：'+(err?.message||err),false);}
+     })();
+     return;
+    }
+   }
+  });
+  pane.addEventListener('input',()=>syncDraftsFromDom());
+  pane.addEventListener('change',()=>syncDraftsFromDom());
+ }
  on('#sidebar-instances','click',e=>{
   const openBtn=e.target.closest('[data-instance-open]');
   if(openBtn&&typeof openClientManager==='function'){

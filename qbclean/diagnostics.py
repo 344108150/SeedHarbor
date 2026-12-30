@@ -72,6 +72,40 @@ def collect(connection, roots, status, qb_factory, tr_factory, nas_factory, prog
     for service in ('qb', 'transmission', 'nas'):
         value = health[service]
         checks.append({'service': service, **{k: value.get(k) for k in ('status', 'checked_at', 'latency_ms', 'detail', 'code', 'action')}})
+    for dl in getattr(connection, 'extra_downloaders', ()) or ():
+        if not dl.enabled or not dl.url:
+            continue
+        start = time.monotonic()
+        label = (dl.name or '').strip() or dl.id
+        try:
+            factory = tr_factory if dl.kind == 'transmission' else qb_factory
+            client = factory(dl.as_connection())
+            try:
+                client.client.timeout = httpx.Timeout(8, connect=5)
+                ver = client.login()
+            finally:
+                client.close()
+            checks.append({'service': label, 'status': 'online', 'checked_at': time.time(),
+                           'latency_ms': round((time.monotonic() - start) * 1000),
+                           'detail': ver, 'code': None, 'action': None})
+        except Exception as exc:
+            checks.append({'service': label, 'status': 'offline', 'checked_at': time.time(),
+                           'latency_ms': None, **classify_error(exc)})
+    for host in getattr(connection, 'extra_ssh_hosts', ()) or ():
+        if not host.enabled or not host.host:
+            continue
+        start = time.monotonic()
+        label = (host.name or '').strip() or host.id
+        try:
+            with nas_factory(host.as_connection()) as nas:
+                result = nas.run({'op': 'probe'}, timeout=20)
+            checks.append({'service': label, 'status': 'online', 'checked_at': time.time(),
+                           'latency_ms': round((time.monotonic() - start) * 1000),
+                           'detail': result.get('system') or result.get('platform') or 'SSH · OK',
+                           'code': None, 'action': None})
+        except Exception as exc:
+            checks.append({'service': label, 'status': 'offline', 'checked_at': time.time(),
+                           'latency_ms': None, **classify_error(exc)})
     progress(1, 2, '检查扫描目录与路径映射，不遍历文件…')
     directories = []
     if health['nas']['status'] == 'online' and roots:

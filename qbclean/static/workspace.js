@@ -137,6 +137,7 @@ function renderConnectionHealth(){
   const el=$('#health-'+name);
   if(el){el.classList.toggle('hidden',!added);el.innerHTML=html;el.title=details.filter(Boolean).join('\n');el.dataset.state=d.state;el.disabled=connectionCheckPending||busy;}
   const status=$('#settings-'+name+'-status');if(status){status.textContent=d.label+(v?.checked_at&&v.status!=='disabled'?' · '+time:'');status.className='settings-status '+d.state;}
+  for(const badge of $$('[data-device-status="'+name+'"]')){badge.textContent=d.label+(v?.checked_at&&v.status!=='disabled'?' · '+time:'');badge.className='settings-status '+d.state;badge.title=details.filter(Boolean).join('\n');}
  }
  $('#health-empty')?.classList.toggle('hidden',any);
  const cap=$('#connection-capsule-summary');

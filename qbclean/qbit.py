@@ -26,12 +26,28 @@ class BatchRejected(RuntimeError):
     """The server explicitly rejected the request before executing it."""
 
 
+# Some NAS reverse proxies / WebUI gateways break subsequent API calls on a
+# reused HTTP keep-alive connection (they return HTTP 404). Remember those
+# hosts and disable connection reuse for them automatically.
+_NO_KEEPALIVE_HOSTS = set()
+
+
+def _disable_keepalive(client):
+    host = (urlsplit(str(client.base_url)).hostname or "").lower()
+    if host:
+        _NO_KEEPALIVE_HOSTS.add(host)
+    client.headers["Connection"] = "close"
+
+
 class QBClient(TorrentReader):
     def __init__(self, connection):
         self.connection = connection
+        headers = {"Referer": connection.qb_url + "/", "Origin": connection.qb_url}
+        if (urlsplit(connection.qb_url).hostname or "").lower() in _NO_KEEPALIVE_HOSTS:
+            headers["Connection"] = "close"
         self.client = httpx.Client(
             base_url=connection.qb_url + "/", timeout=httpx.Timeout(120, connect=10),
-            headers={"Referer": connection.qb_url + "/", "Origin": connection.qb_url},
+            headers=headers,
             follow_redirects=False, trust_env=False,
             limits=httpx.Limits(max_connections=4, max_keepalive_connections=4),
         )
@@ -41,6 +57,9 @@ class QBClient(TorrentReader):
 
     def get(self, path, params=None):
         response = self.client.get("api/v2/" + path, params=params)
+        if response.status_code == 404 and self.client.headers.get("Connection") != "close":
+            _disable_keepalive(self.client)
+            response = self.client.get("api/v2/" + path, params=params)
         if response.status_code in (401, 403):
             raise RuntimeError("qBittorrent 需要登录，或会话已失效。请在连接页填写账号密码后重连。")
         if response.status_code != 200:
@@ -57,14 +76,23 @@ class QBClient(TorrentReader):
         # A LAN whitelist may already authorize reads; do not submit an empty
         # password merely because the previously saved username is present.
         if not self.connection.qb_password:
-            r = self.client.get("api/v2/app/version")
-            if r.status_code == 200:
-                return r.text.strip()
+            try:
+                return self.get("app/version").text.strip()
+            except RuntimeError as exc:
+                if "HTTP 404" not in str(exc):
+                    raise
+                # get() has switched this client to Connection: close; fall
+                # through to the normal login flow on the fresh connection.
         if self.connection.qb_username:
             r = self.client.post("api/v2/auth/login", data={
                 "username": self.connection.qb_username, "password": self.connection.qb_password,
             })
-            if r.status_code != 200 or r.text.strip() != "Ok.":
+            # qBittorrent 5.2.0+ returns HTTP 204 with an empty body on
+            # successful login (and QBT_SID_<port> as the session cookie).
+            login_ok = r.status_code == 204 or (
+                r.status_code == 200 and r.text.strip() in ("Ok.", "Ok")
+            )
+            if not login_ok:
                 raise RuntimeError("qBittorrent 登录失败，请检查账号密码。")
         return self.get("app/version").text.strip()
 

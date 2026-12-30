@@ -45,6 +45,14 @@ class ExtraSshHost(BaseModel):
     fingerprint: str = ''
     python: Literal['auto', 'python3', 'python', 'py -3'] = 'auto'
 
+    @field_validator('host')
+    @classmethod
+    def host_valid(cls, value):
+        value = (value or '').strip()
+        if '://' in value:
+            value = urlsplit(value).hostname or value
+        return value.split('/')[0].strip()
+
     def public(self):
         return self.model_dump(exclude={'password'})
 

@@ -310,40 +310,80 @@ def create_router(*, current_state, idle_required, data_view, store_snapshot,
             force=force,
         )
 
+    def _extra_connection(config, cid):
+        for dl in (getattr(config, 'extra_downloaders', ()) or ()):
+            if dl.enabled and dl.url and dl.kind != 'transmission' and dl.id == cid:
+                return dl.as_connection()
+        return None
+
+
     @router.post('/api/client/action')
     def client_action(req: ClientTorrentActionRequest):
         state = current_state()
         with state.lock:
             idle_required()
             config = state.connection.model_copy(deep=True)
-        qb_hashes = [h for h in req.hashes if not str(h).startswith('tr:')]
-        tr_hashes = [h for h in req.hashes if str(h).startswith('tr:')]
+        extra_ids = {dl.id for dl in (getattr(config, 'extra_downloaders', ()) or ()) if dl.enabled and dl.url}
+        qb_hashes, tr_hashes = [], []
+        grouped_extras = {cid: [] for cid in extra_ids}
+        for raw_h in req.hashes:
+            h = str(raw_h)
+            matched = False
+            for cid in extra_ids:
+                if h.startswith(cid + ':'):
+                    grouped_extras[cid].append(h[len(cid) + 1:])
+                    matched = True
+                    break
+            if matched:
+                continue
+            if h.startswith('tr:'):
+                tr_hashes.append(h)
+            else:
+                qb_hashes.append(h)
         if req.client_id == 'transmission' and not tr_hashes:
             tr_hashes = ['tr:' + h for h in qb_hashes]
             qb_hashes = []
+        if req.client_id in extra_ids and not grouped_extras.get(req.client_id):
+            grouped_extras[req.client_id] = qb_hashes
+            qb_hashes = []
 
         acted = 0
+        def _apply_qb_action(client, hashes):
+            nonlocal acted
+            client.login()
+            for i in range(0, len(hashes), 200):
+                chunk = hashes[i:i + 200]
+                if req.action == 'start':
+                    client.start_tasks(chunk)
+                elif req.action == 'pause':
+                    client.pause_tasks(chunk)
+                elif req.action == 'recheck':
+                    client.recheck_tasks(chunk)
+                elif req.action == 'reannounce':
+                    client.reannounce_tasks(chunk)
+                elif req.action == 'delete_task':
+                    client.delete_tasks(chunk)
+                acted += len(chunk)
+
         if qb_hashes:
             if not config.qb_enabled or not config.qb_url:
                 raise ValueError('qBittorrent 未连接或未配置')
             qb = qb_factory()(config)
             try:
-                qb.login()
-                for i in range(0, len(qb_hashes), 200):
-                    chunk = qb_hashes[i:i + 200]
-                    if req.action == 'start':
-                        qb.start_tasks(chunk)
-                    elif req.action == 'pause':
-                        qb.pause_tasks(chunk)
-                    elif req.action == 'recheck':
-                        qb.recheck_tasks(chunk)
-                    elif req.action == 'reannounce':
-                        qb.reannounce_tasks(chunk)
-                    elif req.action == 'delete_task':
-                        qb.delete_tasks(chunk)
-                    acted += len(chunk)
+                _apply_qb_action(qb, qb_hashes)
             finally:
                 qb.close()
+        for cid, hashes in grouped_extras.items():
+            if not hashes:
+                continue
+            conn = _extra_connection(config, cid)
+            if conn is None:
+                raise ValueError(f'下载器 {cid} 未连接或未配置')
+            client = qb_factory()(conn)
+            try:
+                _apply_qb_action(client, hashes)
+            finally:
+                client.close()
 
         if tr_hashes:
             if not config.transmission_enabled or not config.transmission_url:
@@ -406,12 +446,21 @@ def create_router(*, current_state, idle_required, data_view, store_snapshot,
             finally:
                 tr.close()
         else:
-            if not config.qb_enabled or not config.qb_url:
-                raise ValueError('qBittorrent 未连接或未配置')
-            qb = qb_factory()(config)
+            conn = None
+            raw_h = h[3:] if h.startswith('tr:') else h
+            for dl in (getattr(config, 'extra_downloaders', ()) or ()):
+                if dl.enabled and dl.url and dl.kind != 'transmission' and (cid == dl.id or h.startswith(dl.id + ':')):
+                    conn = dl.as_connection()
+                    if h.startswith(dl.id + ':'):
+                        raw_h = h[len(dl.id) + 1:]
+                    break
+            if conn is None:
+                if not config.qb_enabled or not config.qb_url:
+                    raise ValueError('qBittorrent 未连接或未配置')
+                conn = config
+            qb = qb_factory()(conn)
             try:
                 qb.login()
-                raw_h = h[3:] if h.startswith('tr:') else h
                 files = qb.files(raw_h)
                 trackers = qb.trackers(raw_h)
                 try:
@@ -447,6 +496,17 @@ def create_router(*, current_state, idle_required, data_view, store_snapshot,
                 )
             finally:
                 qb.close()
+        for dl in (getattr(config, 'extra_downloaders', ()) or ()):
+            if dl.enabled and dl.url and dl.kind != 'transmission' and want in ('all', dl.id):
+                qb = qb_factory()(dl.as_connection())
+                try:
+                    qb.login()
+                    updated[dl.id] = qb.set_speed_limits(
+                        toggle_alt=req.toggle_alt, alt_enabled=req.alt_enabled,
+                        dl_limit_kib=req.dl_limit_kib, up_limit_kib=req.up_limit_kib,
+                    )
+                finally:
+                    qb.close()
         if want in ('all', 'transmission') and config.transmission_enabled and config.transmission_url:
             tr = tr_factory()(config)
             try:
@@ -474,6 +534,17 @@ def create_router(*, current_state, idle_required, data_view, store_snapshot,
                 prefs['qb'] = qb.get_preferences()
             finally:
                 qb.close()
+        for dl in (getattr(config, 'extra_downloaders', ()) or ()):
+            if dl.enabled and dl.url and dl.kind != 'transmission' and want in ('all', dl.id):
+                qb = qb_factory()(dl.as_connection())
+                try:
+                    qb.login()
+                    pref = qb.get_preferences()
+                    if isinstance(pref, dict):
+                        pref['name'] = (dl.name or '').strip() or dl.id
+                    prefs[dl.id] = pref
+                finally:
+                    qb.close()
         if want in ('all', 'transmission') and config.transmission_enabled and config.transmission_url:
             tr = tr_factory()(config)
             try:
@@ -501,9 +572,13 @@ def create_router(*, current_state, idle_required, data_view, store_snapshot,
                 return {'ok': True, 'preference': pref}
             finally:
                 tr.close()
-        if not config.qb_enabled or not config.qb_url:
-            raise ValueError('qBittorrent 未连接或未配置')
-        qb = qb_factory()(config)
+        extra_conn = _extra_connection(config, cid)
+        if extra_conn is not None:
+            qb = qb_factory()(extra_conn)
+        else:
+            if not config.qb_enabled or not config.qb_url:
+                raise ValueError('qBittorrent 未连接或未配置')
+            qb = qb_factory()(config)
         try:
             qb.login()
             pref = qb.set_preferences(req)
