@@ -191,6 +191,35 @@ def prepare_structure(snapshot, policy):
             "cross_references": cross_references}
 
 
+def task_client_id(task):
+    return task.get('client_id') or ('transmission' if str(task.get('hash', '')).startswith('tr:') else 'qb')
+
+
+def official_sites(task):
+    """Sites where this task's release group originates and is seeded (官种)."""
+    release = task.get('release') or {}
+    return sorted(set(task.get('sites') or ()) & set(release.get('sites') or ()))
+
+
+def selection_keeps_resource(hashes, tasks, selection):
+    """Whether any task in a resource is still kept by the per-downloader keep rules."""
+    by_client = getattr(selection, 'keep_sites_by_client', None) or {}
+    global_keep = set(getattr(selection, 'keep_sites', None) or ())
+    official_only = bool(getattr(selection, 'keep_official_only', False))
+    for h in hashes:
+        task = tasks.get(h)
+        if not task:
+            continue
+        keep = set(by_client[task_client_id(task)]) if task_client_id(task) in by_client else global_keep
+        if not keep:
+            continue
+        task_official = set(official_sites(task))
+        for station in task.get('sites') or ():
+            if station in keep and (not official_only or station in task_official):
+                return True
+    return False
+
+
 def analyze(snapshot, policy, observations=None, structure=None, release_mappings=None, bonus_rules=None):
     policy = migrate_policy(policy, snapshot)
     now = snapshot.get("captured_at", time.time())
@@ -282,6 +311,7 @@ def analyze(snapshot, policy, observations=None, structure=None, release_mapping
             eligible = False
         rows.append({**t, "sites": sites[h], "shared": h in shared, "protected": protected,
                      "release": resolve_clues(structure['release_clues'][h], release_mappings),
+                     "official": official_sites({"sites": sites[h], "release": resolve_clues(structure['release_clues'][h], release_mappings)}),
                      "selectable": safe,
                      "resource_eligible": not protected and safe and (not filter_rules or old_enough),
                      "eligible": eligible, "groups": groups, "reasons": reasons, "anomalies": anomalies,
@@ -493,7 +523,9 @@ def make_plan(snapshot, policy, selection, observations=None, reference_resolver
             raise ValueError('资源共用关系已变化，请重新筛选')
         for ident in selection.resource_ids:
             group = groups[ident]
-            if set(group['sites']) & set(selection.keep_sites):
+            if selection_keeps_resource(group['hashes'], task_by_hash, selection):
+                if selection.keep_official_only:
+                    raise ValueError('所选资源仍有保留站点的官种做种（只保留官种已开启），已阻止清理')
                 raise ValueError('所选资源仍有希望保留的站点做种，已阻止清理')
             if not group['eligible'] and not (selection.allow_protected and group['selectable']):
                 raise ValueError('所选资源含完全保留、保护期或不允许清理的任务')

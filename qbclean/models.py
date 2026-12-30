@@ -147,6 +147,8 @@ class Policy(BaseModel):
     exclude_paths: list[str] = Field(default_factory=list)
     path_maps: list[dict[str, str]] = Field(default_factory=list)
     resource_keep_sites: list[str] = Field(default_factory=list)
+    resource_keep_sites_by_client: dict[str, list[str]] = Field(default_factory=dict)
+    keep_official_only: bool = False
 
 
 class Selection(BaseModel):
@@ -155,6 +157,8 @@ class Selection(BaseModel):
     delete_task_files: bool = False
     resource_ids: list[str] = Field(default_factory=list)
     keep_sites: list[str] = Field(default_factory=list)
+    keep_sites_by_client: dict[str, list[str]] = Field(default_factory=dict)
+    keep_official_only: bool = False
     allow_protected: bool = False
     allow_unmeasured: bool = False
     auto_sync: bool = False
@@ -162,6 +166,8 @@ class Selection(BaseModel):
 
 class ResourceSites(BaseModel):
     sites: list[str] = Field(default_factory=list, max_length=1000)
+    by_client: dict[str, list[str]] | None = None
+    official_only: bool | None = None
 
 
 class Execute(BaseModel):
@@ -192,6 +198,8 @@ class TableSort(BaseModel):
 
 class ResourceFilterState(BaseModel):
     keep_sites: list[str] = Field(default_factory=list, max_length=1000)
+    keep_sites_by_client: dict[str, list[str]] = Field(default_factory=dict)
+    keep_official_only: bool = False
     site_hosts: dict[str, list[str]] = Field(default_factory=dict)
     resource_query: str = Field(default='', max_length=500)
     site_query: str = Field(default='', max_length=500)

@@ -224,7 +224,14 @@ def _extract_seeders(task: dict, site_hosts: set[str], details: dict | None) -> 
 
 def _is_official_for_site(task: dict, site_id: str) -> bool:
     rel = task.get('release')
-    if not isinstance(rel, dict) or not rel.get('official'):
+    if not isinstance(rel, dict):
+        return False
+    groups = rel.get('groups')
+    if isinstance(groups, list):
+        # Current analyze() shape: release groups resolved from filenames.
+        return any(isinstance(g, dict) and g.get('site_id') == site_id and not g.get('ignored')
+                   for g in groups)
+    if not rel.get('official'):
         return False
     if rel.get('site_id') == site_id:
         return True

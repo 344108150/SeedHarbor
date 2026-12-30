@@ -505,6 +505,38 @@ def test_resource_station_preferences_are_saved_without_rebuilding_data(context,
     assert saved.model_dump(exclude={'resource_keep_sites'})=={k:v for k,v in before.items() if k!='resource_keep_sites'}
 
 
+def test_resource_keep_sites_per_downloader_and_official_only_are_saved(context, monkeypatch):
+    server, client, headers = context
+    monkeypatch.setattr(server, 'data', lambda: pytest.fail('saving a filter should not analyze all files'))
+    result=client.post('/api/resource-sites',headers=headers,json={
+        'sites':['a.pt','b.pt'],'by_client':{'qb':['a.pt'],'qb-2':['b.pt','c.pt']},'official_only':True})
+    assert result.status_code==200
+    assert result.json()['official_only'] is True
+    saved=server.State().policy
+    assert saved.resource_keep_sites==['a.pt','b.pt']
+    assert saved.resource_keep_sites_by_client=={'qb':['a.pt'],'qb-2':['b.pt','c.pt']}
+    assert saved.keep_official_only is True
+
+
+def test_extra_downloader_connection_test_closes_client_without_context_manager(context, monkeypatch):
+    server, client, headers = context
+    instances=[]
+    class FakeQB:
+        def __init__(self, connection):
+            self.connection=connection;self.closed=False;instances.append(self)
+        def login(self):
+            return 'v5.2.4'
+        def close(self):
+            self.closed=True
+    monkeypatch.setattr(server,'QBClient',FakeQB)
+    r=client.post('/api/connection',headers=headers,json={'qb_enabled':False,'extra_downloaders':[
+        {'id':'qb-2','name':'美国大盘鸡','enabled':True,'url':'http://162.35.98.201:8080','username':'dongjie','password':''}]})
+    assert r.status_code==200
+    tested=client.post('/api/connection/test-extra',headers=headers,json={'id':'qb-2'})
+    assert tested.status_code==200 and tested.json()['version']=='v5.2.4'
+    assert instances and all(i.closed for i in instances)
+
+
 def test_named_filters_persist_update_and_delete_without_nas_or_policy_changes(context, monkeypatch):
     server, client, headers = context
     before = server.state.policy.model_dump()

@@ -174,14 +174,21 @@ def create_router(*, current_state, idle_required, save, save_credentials=None, 
                 raise HTTPException(404, "未找到指定的扩展下载器，请先点击保存")
             cfg = match.as_connection()
             kind = match.kind
+        client = None
         try:
             factory = tr_factory() if kind == 'transmission' else qb_factory()
-            with factory(cfg) as client:
-                if hasattr(client, 'login'):
-                    client.login()
-                ver = client.version() if hasattr(client, 'version') else 'OK'
-            return {"ok": True, "id": dl_id, "version": str(ver)}
+            client = factory(cfg)
+            ver = client.login() if hasattr(client, 'login') else None
+            if not isinstance(ver, str) or not ver.strip():
+                ver = 'OK'
+            return {"ok": True, "id": dl_id, "version": str(ver).strip()}
         except Exception as exc:
             raise HTTPException(400, str(exc) if isinstance(exc, (ValueError, RuntimeError)) else f"连接失败：{type(exc).__name__}") from None
+        finally:
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
 
     return router

@@ -1,6 +1,7 @@
 'use strict';
 
 let crossSites=null,crossSiteUniverse=new Set(),crossSelected=new Set(),crossSiteHosts=new Map();
+let crossKeptByClient=null,crossKeepClient='',crossKeepOfficial=false,crossKeepInitialized=false;
 let crossTable=null,crossTableReady=false,crossVisibleStations=[],crossStationPool=[],crossStationSort=[{field:"profile",dir:"asc"}];
 let crossColumnFilters={},crossSiteColumnFilters={},crossResourceCache=null,crossResourceSource=null,crossTaskSource=null,crossSiteSource=null;
 let crossRenderedResources=null,crossUiFrame=0;
@@ -28,8 +29,8 @@ function applyResourceColumns(){
  for(const row of crossTable.getRows('visible'))row.normalizeHeight();
 }
 function resourceFilterLabels(filters,query,kind,onlySelected,nameForSite){
- const labels=[],names={title:'名称',sites:'做种站点',task_count:'任务数',amount:'占用空间',uploaded:'累计上传',seed_days:'最短做种天数',idle_days:'无活动天数',upload_multiple:'上传回报',eligibility:'选择条件',tags:'标签',categories:'分类',clients:'下载器',release_origin:'官种归属',release_tags:'文件名标签'};
- const choices={'@matched':'已识别官种','@unmatched':'未识别官种','@mixed':'含多个原发布站',allowed:'可整份清理',protected:'受保护',blocked:'状态暂不支持',qb:'qBittorrent',transmission:'Transmission'};
+ const labels=[],names={title:'名称',sites:'做种站点',task_count:'任务数',amount:'占用空间',uploaded:'累计上传',seed_days:'最短做种天数',idle_days:'无活动天数',upload_multiple:'上传回报',eligibility:'选择条件',tags:'标签',categories:'分类',clients:'下载器',official:'官种状态',release_origin:'官种归属',release_tags:'文件名标签'};
+ const choices={'@matched':'已识别官种','@unmatched':'未识别官种','@mixed':'含多个原发布站',allowed:'可整份清理',protected:'受保护',blocked:'状态暂不支持',yes:'仅官种',no:'仅非官种',qb:'qBittorrent',transmission:'Transmission'};
  if(query.trim())labels.push({key:'@query',text:'搜索：'+query.trim()});
  if(normalizeResourceKind(kind)!=='all')labels.push({key:'@kind',text:({multi:'多站资源',single:'单站资源',reuse:'复用做种',anomaly:'异常 / 红种',nohl:'无外部硬链接'})[normalizeResourceKind(kind)]});
  if(onlySelected)labels.push({key:'@selected',text:'只看已选'});
@@ -49,7 +50,7 @@ function renderResourceFilterChips(){
  const html=labels.map(f=>`<button type="button" data-clear-resource-filter="${esc(f.key)}" title="${esc(f.text)}" aria-label="移除筛选 ${esc(f.text)}"><span>${esc(f.text)}</span><b aria-hidden="true">×</b></button>`).join('');
  if(resourceFilterMarkup!==html){box.innerHTML=html;resourceFilterMarkup=html;}
  $('#cross-reset-filters').disabled=!labels.length;
- const extra=labels.filter(f=>['release_origin','release_tags','clients','tags','categories'].includes(f.key)).length;
+ const extra=labels.filter(f=>['official','release_origin','release_tags','clients','tags','categories'].includes(f.key)).length;
  $('#cross-extra-count').textContent=extra;
  $('#cross-extra-count').classList.toggle('hidden',!extra);
  $('#cross-more-filters').classList.toggle('has-filters',extra>0);
@@ -59,19 +60,77 @@ function setResourceFiltersOpen(open){
  $('#cross-more-filters').setAttribute('aria-expanded',String(open));
 }
 function invertChoices(universe,current){return new Set([...universe].filter(id=>!current.has(id)));}
+function taskClientId(t){return t?.client_id||(String(t?.hash||'').startsWith('tr:')?'transmission':'qb');}
+function taskOfficialSites(t){
+ if(Array.isArray(t?.official))return t.official;
+ const origin=t?.release?.sites||[];
+ return (t?.sites||[]).filter(s=>origin.includes(s));
+}
+function taskIsOfficial(t){return taskOfficialSites(t).length>0;}
+function keptForClient(keptByClient,clientId,fallback){
+ if(keptByClient&&Object.prototype.hasOwnProperty.call(keptByClient,clientId))return keptByClient[clientId];
+ return fallback||null;
+}
+function taskKeptBySites(t,kept,officialOnly){
+ if(!kept||!kept.size)return false;
+ const official=officialOnly?taskOfficialSites(t):null;
+ return (t?.sites||[]).some(s=>kept.has(s)&&(!officialOnly||official.includes(s)));
+}
+function resourceKept(g,keptByClient,officialOnly,fallback){
+ if(Array.isArray(g?.members)&&g.members.length){
+  return g.members.some(t=>taskKeptBySites(t,keptForClient(keptByClient,taskClientId(t),fallback),officialOnly));
+ }
+ const kept=fallback||new Set();
+ return (g?.sites||[]).some(s=>kept.has(s));
+}
+function resourceKeptForClient(g,clientId,kept,officialOnly){
+ const members=Array.isArray(g?.members)?g.members:[];
+ if(!members.length)return (g?.sites||[]).some(s=>kept.has(s));
+ return members.some(t=>taskClientId(t)===clientId&&taskKeptBySites(t,kept,officialOnly));
+}
+function crossClientList(){
+ const list=(data?.downloaders||[]).map(d=>({id:d.id,name:d.name||(typeof downloaderName==='function'?downloaderName({client_id:d.id}):d.id)}));
+ return list.length?list:[{id:'qb',name:'qBittorrent'}];
+}
+function initCrossKeepState(){
+ const clients=crossClientList();
+ const savedBy=policy?.resource_keep_sites_by_client||{};
+ const global=new Set(policy?.resource_keep_sites||[]);
+ const next={};
+ for(const client of clients){
+  next[client.id]=new Set(Object.prototype.hasOwnProperty.call(savedBy,client.id)?(savedBy[client.id]||[]):[...global]);
+ }
+ for(const [id,sites]of Object.entries(savedBy))if(!(id in next))next[id]=new Set(sites||[]);
+ crossKeptByClient=next;
+ if(!clients.some(c=>c.id===crossKeepClient))crossKeepClient=clients[0].id;
+ crossSites=crossKeptByClient[crossKeepClient]||new Set();
+ crossKeepOfficial=policy?.keep_official_only===true;
+ crossKeepInitialized=true;
+}
+function syncKeptAliases(kept,hosts){
+ if(!kept||!data)return kept;
+ const next=new Set();
+ for(const id of kept){
+  const known=hosts.get(id)||[],matches=data.sites.filter(s=>s.id===id||(s.hosts||[]).some(h=>known.includes(h)));
+  if(matches.length)matches.forEach(s=>next.add(s.id));else next.add(id);
+ }
+ return next;
+}
 function normalizeResourceKind(kind){return ['full','partial'].includes(kind)?'reuse':['all','multi','single','reuse','anomaly','nohl'].includes(kind)?kind:'all';}
 function isReusedResource(g){return (g.task_count??g.hashes?.length??0)>1;}
 function matchesResourceKind(g,kind){kind=normalizeResourceKind(kind);return kind==='all'||(kind==='multi'?g.site_count>1:kind==='single'?g.site_count<=1:kind==='anomaly'?(g.anomaly_count||0)>0:kind==='nohl'?g.retained_by_hardlinks===0&&(g.estimated_reclaim||0)>0:isReusedResource(g));}
-function filterCrossResources(resources,keptSites,query='',groupId='',onlySelected=false,selection=new Set(),kind='all'){
+function filterCrossResources(resources,keptSites,query='',groupId='',onlySelected=false,selection=new Set(),kind='all',options={}){
  const text=query.trim().toLowerCase();
- return resources.filter(g=>!g.sites.some(s=>keptSites.has(s))&&(!groupId||g.id===groupId)
+ const isKept=typeof options.isKept==='function'?options.isKept:g=>g.sites.some(s=>keptSites.has(s));
+ return resources.filter(g=>!isKept(g)&&(!groupId||g.id===groupId)
   &&(!onlySelected||selection.has(g.id))&&matchesResourceKind(g,kind)
   &&(!text||g.search.toLowerCase().includes(text)));
 }
 function canSelectCross(g){return Boolean(g&&(g.selectable??g.eligible));}
 function selectCrossResources(rows,current,mode){const next=new Set(current);for(const g of rows){if(!canSelectCross(g))continue;if(mode==='invert'&&next.has(g.id))next.delete(g.id);else next.add(g.id);}return next;}
-function remainingCrossSites(resources,sites,kept){
- const available=resources.filter(g=>!g.sites.some(id=>kept.has(id))),counts=new Map();
+function remainingCrossSites(resources,sites,kept,options={}){
+ const isKept=typeof options.isKept==='function'?options.isKept:g=>g.sites.some(id=>kept.has(id));
+ const available=resources.filter(g=>!isKept(g)),counts=new Map();
  for(const g of available)for(const id of g.sites){
   const value=counts.get(id)||{count:0,tasks:0,amount:0,unmeasured:false};
   value.count++;value.tasks+=g.task_count;value.amount+=g.allocated||0;value.unmeasured||=g.allocated==null||g.storage_coverage?.unmeasured>0;counts.set(id,value);
@@ -112,13 +171,16 @@ function crossResources(){
   const reason=unsafe.length
    ?`不可勾选：${unsafe.slice(0,2).map(t=>`${downloaderName(t)}「${t.name}」(${t.state||'状态异常'}${t.progress!=null&&t.progress<0.9999?' '+(t.progress*100).toFixed(1)+'%':''})`).join('；')}${unsafe.length>2?` 等 ${unsafe.length} 个任务`:''}（未完成/校验/移动/缺文件）`
    :(blocked.length?blocked[0].protected?'关联任务所属站点完全保留':blocked[0].reasons.find(r=>r.includes('保护期')||r.includes('不允许'))||'关联任务受保护':'可整份清理');
-  return {...g,releaseInfo,release_origin:releaseInfo.origin,release_tags:releaseInfo.tags,...resourceActivity(members,data.captured_at,g.storage_coverage?.unmeasured?null:g.allocated),members,display,title:display?.media?.title||display?.name||'未命名资源',amount:measuredStorage(g),eligibility:g.eligible?'allowed':canSelectCross(g)?'protected':'blocked',reason,
-   search:[releaseInfo.search,...members.map(t=>[t.name,t.media?.title,t.save_path,t.content_path,t.tags,t.category].join(' '))].join(' ').toLowerCase()};
+  const officialMembers=members.filter(taskIsOfficial);
+  const official=officialMembers.length?'yes':'no';
+  const officialSites=[...new Set(officialMembers.flatMap(taskOfficialSites))];
+  return {...g,releaseInfo,release_origin:releaseInfo.origin,release_tags:releaseInfo.tags,official,official_task_count:officialMembers.length,official_sites:officialSites,...resourceActivity(members,data.captured_at,g.storage_coverage?.unmeasured?null:g.allocated),members,display,title:display?.media?.title||display?.name||'未命名资源',amount:measuredStorage(g),eligibility:g.eligible?'allowed':canSelectCross(g)?'protected':'blocked',reason,
+   search:[official==='yes'?'官种':officialMembers.length===0?'非官种':'',releaseInfo.search,...members.map(t=>[t.name,t.media?.title,t.save_path,t.content_path,t.tags,t.category].join(' '))].join(' ').toLowerCase()};
  });
 }
 function crossRows(){
  if(crossTableReady)return crossTable.getRows('active').map(row=>row.getData());
- return filterCrossResources(crossResources(),crossSites||new Set(),$('#cross-task-search').value,'',$('#cross-only-selected').checked,crossSelected,$('#cross-kind').value).filter(g=>matchesCrossColumns(g,crossColumnFilters));
+ return filterCrossResources(crossResources(),crossSites||new Set(),$('#cross-task-search').value,'',$('#cross-only-selected').checked,crossSelected,$('#cross-kind').value,{isKept:resourceIsKept}).filter(g=>matchesCrossColumns(g,crossColumnFilters));
 }
 function crossPageRows(rows,currentPage,pageSize){return rows.slice((currentPage-1)*pageSize,currentPage*pageSize);}
 function refreshCrossSelectionRows(){
@@ -241,7 +303,8 @@ function filterPopup(field,title,kind='text',stationTable=false,choices=()=>[]){
 }
 function filterColumn(title,field,kind='text',station=false,choices){return {title,field,headerPopup:filterPopup(field,title,kind,station,choices),headerPopupIcon:filterIcon};}
 function resourceFilterSignature(query,kind,only,kept,selection,columns){
- return JSON.stringify([query,kind,only,[...kept].sort(),only?[...selection].sort():[],columns]);
+ const keptKey=typeof kept==='string'?kept:JSON.stringify([...kept].sort());
+ return JSON.stringify([query,kind,only,keptKey,only?[...selection].sort():[],columns]);
 }
 function syncCrossFilterSelect(select,rule){
  select.querySelector('option[data-filter-summary]')?.remove();
@@ -255,21 +318,22 @@ function syncCrossFilterSelect(select,rule){
 }
 function applyCrossTableFilters(station=false){
  if(station){renderCrossSiteGrid(crossStationPool);queueCrossSummary();return;}
- for(const [id,field]of [['cross-tag-filter','tags'],['cross-category-filter','categories'],['cross-client-filter','clients'],['cross-release-filter','release_origin'],['cross-format-filter','release_tags']])syncCrossFilterSelect($('#'+id),crossColumnFilters[field]);
+ for(const [id,field]of [['cross-tag-filter','tags'],['cross-category-filter','categories'],['cross-client-filter','clients'],['cross-official-filter','official'],['cross-release-filter','release_origin'],['cross-format-filter','release_tags']])syncCrossFilterSelect($('#'+id),crossColumnFilters[field]);
  renderResourceFilterChips();
  const table=crossTable;if(!crossTableReady)return;
  const query=$('#cross-task-search').value.trim().toLowerCase(),kind=$('#cross-kind').value,only=$('#cross-only-selected').checked,kept=crossSites||new Set();
- const signature=resourceFilterSignature(query,kind,only,kept,crossSelected,crossColumnFilters);
+ const keptKey=crossKeptByClient?JSON.stringify([Object.fromEntries(Object.entries(crossKeptByClient).map(([id,set])=>[id,[...set].sort()])),crossKeepOfficial]):[...kept].sort();
+ const signature=resourceFilterSignature(query,kind,only,keptKey,crossSelected,crossColumnFilters);
  if(crossFilterSource!==crossRenderedResources||crossFilterSignature!==signature){
   crossFilterSource=crossRenderedResources;crossFilterSignature=signature;
-  table.setFilter(g=>!g.sites.some(s=>kept.has(s))&&(!query||g.search.includes(query))&&(!only||crossSelected.has(g.id))&&matchesResourceKind(g,kind)&&matchesCrossColumns(g,crossColumnFilters));
+  table.setFilter(g=>!resourceIsKept(g)&&(!query||g.search.includes(query))&&(!only||crossSelected.has(g.id))&&matchesResourceKind(g,kind)&&matchesCrossColumns(g,crossColumnFilters));
  }
  const filters=station?crossSiteColumnFilters:crossColumnFilters;
  for(const column of table.getColumns())column.getElement().classList.toggle('column-filter-active',Boolean(filters[column.getField()]));
  queueCrossSummary();
 }
 // Keep heavy task members outside the grid. Tabulator data exports clone rows.
-function crossGridRows(groups){return groups.map(g=>({id:g.id,title:g.title,search:g.search,releaseInfo:g.releaseInfo,release_origin:g.release_origin,release_tags:g.release_tags,path:g.display.content_path||g.display.save_path,sites:g.sites,site_count:g.site_count,task_count:g.task_count,sharing:g.sharing,storage_coverage:g.storage_coverage,unique_files:g.unique_files,amount:g.amount,allocated:g.allocated,uploaded:g.uploaded,seed_days:g.seed_days,seed_days_max:g.seed_days_max,idle_days:g.idle_days,upload_multiple:g.upload_multiple,tags:g.tags,categories:g.categories,clients:g.clients,eligible:g.eligible,selectable:g.selectable,eligibility:g.eligibility,reason:g.reason}));}
+function crossGridRows(groups){return groups.map(g=>({id:g.id,title:g.title,search:g.search,releaseInfo:g.releaseInfo,official:g.official||'no',official_task_count:g.official_task_count||0,official_sites:g.official_sites||[],release_origin:g.release_origin,release_tags:g.release_tags,path:g.display.content_path||g.display.save_path,sites:g.sites,site_count:g.site_count,task_count:g.task_count,sharing:g.sharing,storage_coverage:g.storage_coverage,unique_files:g.unique_files,amount:g.amount,allocated:g.allocated,uploaded:g.uploaded,seed_days:g.seed_days,seed_days_max:g.seed_days_max,idle_days:g.idle_days,upload_multiple:g.upload_multiple,tags:g.tags,categories:g.categories,clients:g.clients,eligible:g.eligible,selectable:g.selectable,eligibility:g.eligibility,reason:g.reason}));}
 function crossTableOptions(){return {layout:'fitColumns',index:'id',columnDefaults:{resizable:true,headerSortTristate:true,headerTooltip:true,vertAlign:'middle'},placeholder:'当前筛选下没有资源',locale:'zh-cn',langs:{'zh-cn':{pagination:{page_size:'每页',page_title:'显示页',first:'首页',first_title:'首页',last:'末页',last_title:'末页',prev:'上一页',prev_title:'上一页',next:'下一页',next_title:'下一页',all:'全部',counter:{showing:'显示',of:'/',rows:'项',pages:'页'}}}},renderVertical:'virtual'};}
 function filteredStationTiles(sites,query,group,filters,sorts,profiles){
  const text=query.trim().toLowerCase();
@@ -293,7 +357,7 @@ function ensureCrossTables(groups){
  if(!crossTable){
   crossTable=new Tabulator('#cross-resource-table',{...crossTableOptions(),maxHeight:580,data:crossGridRows(groups),pagination:true,paginationSize:50,paginationSizeSelector:[25,50,100],paginationButtonCount:3,paginationCounter:'rows',paginationOutOfRange:'first',initialSort:[{column:'amount',dir:'desc'}],rowFormatter:row=>{const el=row.getElement(),g=row.getData();el.dataset.resourceRow=g.id;el.tabIndex=0;el.setAttribute('aria-selected',String(crossSelected.has(g.id)));el.classList.toggle('cross-selected-row',crossSelected.has(g.id));el.classList.toggle('cross-multi-row',g.site_count>1);el.classList.toggle('cross-protected-row',!g.eligible);},columns:[
    {title:'选择',field:'pick',width:compactResourceLayout()?34:54,minWidth:34,headerSort:false,resizable:false,formatter:cell=>{const g=cell.getRow().getData();return `<input type="checkbox" data-cross-resource="${esc(g.id)}" ${crossSelected.has(g.id)?'checked':''} ${canSelectCross(g)&&!busy?'':'disabled'} title="${esc(g.reason)}" aria-label="选择资源 ${esc(g.title)}">`;}},
-   {...filterColumn('资源 / 保存位置','title'),minWidth:140,widthGrow:3,variableHeight:true,formatter:cell=>{const g=cell.getRow().getData();return `<div class="grid-resource-title"><div class="resource-name-line"><button class="task-name" data-cross-group="${esc(g.id)}" title="${esc(g.title)}">${esc(g.title)}</button><span class="task-count-badge ${g.eligible?'':'protected'}" title="${esc(g.reason)}">${g.task_count} 任务</span>${!canSelectCross(g)?`<span class="tag amber" title="${esc(g.reason)}">不可选</span>`:''}</div><div class="resource-reference-line">${isReusedResource(g)?'<span class="sharing-label">复用做种</span>':''}<span class="cross-path" title="${esc(g.path)}">${esc(g.path)}</span>${pathCopyButton(g.path)}</div><div class="mobile-official-origin">${resourceOriginCell(g)}</div><div class="mobile-resource-sites"><span title="${esc(g.sites.map(siteName).join(' · '))}">${esc(g.sites.map(siteName).join(' · '))}</span></div></div>`;}},
+   {...filterColumn('资源 / 保存位置','title'),minWidth:140,widthGrow:3,variableHeight:true,formatter:cell=>{const g=cell.getRow().getData();const officialTag=g.official==='yes'?`<span class="official-badge" title="官种：发布组属于当前做种站点${g.official_sites?.length?'（'+g.official_sites.length+' 个站点）':''}">官种</span>`:`<span class="official-cross" title="非官种：跨站辅种、发布组属于其他站点或未识别">非官种</span>`;return `<div class="grid-resource-title"><div class="resource-name-line"><button class="task-name" data-cross-group="${esc(g.id)}" title="${esc(g.title)}">${esc(g.title)}</button>${officialTag}<span class="task-count-badge ${g.eligible?'':'protected'}" title="${esc(g.reason)}">${g.task_count} 任务</span>${!canSelectCross(g)?`<span class="tag amber" title="${esc(g.reason)}">不可选</span>`:''}</div><div class="resource-reference-line">${isReusedResource(g)?'<span class="sharing-label">复用做种</span>':''}<span class="cross-path" title="${esc(g.path)}">${esc(g.path)}</span>${pathCopyButton(g.path)}</div><div class="mobile-official-origin">${resourceOriginCell(g)}</div><div class="mobile-resource-sites"><span title="${esc(g.sites.map(siteName).join(' · '))}">${esc(g.sites.map(siteName).join(' · '))}</span></div></div>`;}},
    {...filterColumn('官种归属','release_origin','choices',false,()=>releaseOriginChoices(crossResources())),minWidth:145,width:160,variableHeight:true,headerSort:false,headerTooltip:'根据任务名及文件名推断的原发布站，与当前做种站点分开。点击归属可查看依据并校对。',formatter:cell=>resourceOriginCell(cell.getRow().getData())},
    {...filterColumn('做种站点','sites','choices',false,()=>data.sites.map(s=>[s.id,s.name])),minWidth:220,widthGrow:2,headerSort:false,formatter:cell=>resourceStationChips(cell.getRow().getData().sites)},
    {...filterColumn('任务','task_count','number'),minWidth:100,width:100,sorter:'number',hozAlign:'right',formatter:cell=>`<span class="metric-tasks">${number(cell.getValue())}</span>`},
@@ -307,45 +371,89 @@ function ensureCrossTables(groups){
   crossTable.on('tableBuilt',()=>{crossTableReady=true;crossRenderedResources=groups;applyPresetSort();maybeApplyDefaultPreset();applyResourceColumns();applyCrossTableFilters();refreshCrossSelectionRows();});crossTable.on('dataFiltered',queueCrossSummary);crossTable.on('dataSorted',queueCrossSummary);crossTable.on('renderComplete',refreshCrossSelectionRows);
  }
 }
+function resourceIsKept(g){
+ if(crossKeptByClient)return resourceKept(g,crossKeptByClient,crossKeepOfficial,new Set(policy?.resource_keep_sites||[]));
+ return (g?.sites||[]).some(s=>(crossSites||new Set()).has(s));
+}
+function setActiveKept(sites){
+ const next=sites instanceof Set?sites:new Set(sites||[]);
+ crossSites=next;
+ if(crossKeepInitialized&&crossKeptByClient&&crossKeepClient)crossKeptByClient[crossKeepClient]=next;
+}
 function renderCrossSeed(){
  const groups=crossResources(),complete=Boolean(data?.files_complete);
  crossSiteUniverse=new Set((data?.sites||[]).filter(visibleStorageSite).map(s=>s.id));
- if(crossSites===null&&policy)crossSites=new Set(policy.resource_keep_sites||[]);
- if(crossSites&&data){const next=new Set();for(const id of crossSites){const hosts=crossSiteHosts.get(id)||[],matches=data.sites.filter(s=>s.id===id||s.hosts.some(h=>hosts.includes(h)));if(matches.length)matches.forEach(s=>next.add(s.id));else next.add(id);}crossSites=next;crossSiteHosts=new Map(data.sites.map(s=>[s.id,s.hosts]));}
- const kept=crossSites||new Set(),pool=remainingCrossSites(groups,data?.sites||[],kept),available=pool.available;
+ if(!crossKeepInitialized||!crossKeptByClient)initCrossKeepState();
+ crossSiteHosts=new Map((data?.sites||[]).map(s=>[s.id,s.hosts||[]]));
+ for(const [id,set]of Object.entries(crossKeptByClient))crossKeptByClient[id]=syncKeptAliases(set,crossSiteHosts);
+ const clientList=crossClientList();
+ const savedForInit=policy?.resource_keep_sites_by_client||{},globalForInit=policy?.resource_keep_sites||[];
+ for(const client of clientList)if(!crossKeptByClient[client.id])crossKeptByClient[client.id]=new Set(Object.prototype.hasOwnProperty.call(savedForInit,client.id)?(savedForInit[client.id]||[]):globalForInit);
+ if(!clientList.some(c=>c.id===crossKeepClient))crossKeepClient=clientList[0].id;
+ if(!crossKeptByClient[crossKeepClient])crossKeptByClient[crossKeepClient]=new Set();
+ crossSites=crossKeptByClient[crossKeepClient];
+ const kept=crossSites;
+ const activeClient=clientList.find(c=>c.id===crossKeepClient)||{id:crossKeepClient,name:crossKeepClient};
+ const clientResources=groups.filter(g=>!Array.isArray(g.members)||!g.members.length||g.members.some(t=>taskClientId(t)===crossKeepClient));
+ const pool=remainingCrossSites(clientResources,data?.sites||[],kept,{isKept:g=>resourceKeptForClient(g,crossKeepClient,kept,crossKeepOfficial)});
+ const available=groups.filter(g=>!resourceIsKept(g));
  const allowed=new Set(available.filter(canSelectCross).map(g=>g.id));crossSelected=new Set([...crossSelected].filter(id=>allowed.has(id)));
  $('#cross-count').textContent=complete?number(groups.length):'';
  $('#cross-scan-details').textContent=complete?'同步列表变化':'读取资源列表';$('#cross-scan-disk').textContent=data?.disk_scanned?'核对磁盘变化':'扫描磁盘占用';
- $('#cross-readiness').textContent=data?.cache?.needs_refresh?(data.cache.refresh_reason||'数据需要更新，请同步下载器变化后继续审核。'):!complete?'先读取任务文件清单，才能按实际共用文件去重。':'勾选保留站点后立即排除其全部资源；完全被覆盖的站点自动隐藏。剩下的资源不与保留站点共用文件。';
+ $('#cross-readiness').textContent=data?.cache?.needs_refresh?(data.cache.refresh_reason||'数据需要更新，请同步下载器变化后继续审核。'):!complete?'先读取任务文件清单，才能按实际共用文件去重。':`每个下载器可单独设置保留站点${crossKeepOfficial?'（当前只保留官种）':''}；资源按所属下载器判断，命中保留站点即排除；完全被覆盖的站点自动隐藏。`;
  $('#cross-readiness').classList.toggle('hidden',complete&&!data?.cache?.needs_refresh);
- $('#cross-stats').innerHTML=[['去重资源',complete?number(groups.length):'待读取'],['其中多站资源',complete?number(groups.filter(g=>g.site_count>1).length):'—'],['已由选定站点保留',complete?number(groups.length-available.length):'—'],['剩余待筛选资源',complete?number(available.length):'—']].map(([name,value])=>`<div><span>${name}</span><strong>${value}</strong></div>`).join('');
- $('#cross-kept-sites').innerHTML=kept.size?[...kept].map(id=>{const site=data?.sites.find(s=>s.id===id);return `<button type="button" class="kept-site-chip" data-unkeep-site="${esc(id)}" title="点击取消保留 ${esc(site?.name||id)}" aria-label="撤销保留 ${esc(site?.name||id)}">${site?siteIcon(site):''}<span>${esc(site?.name||id)}</span></button>`;}).join(''):'<span class="muted">尚未选择，当前列出全部资源</span><button type="button" class="button small" data-open-site-picker>选择保留站点</button>';
+ $('#cross-stats').innerHTML=[['去重资源',complete?number(groups.length):'待读取'],['其中多站资源',complete?number(groups.filter(g=>g.site_count>1).length):'—'],['已由保留规则保留',complete?number(groups.length-available.length):'—'],['剩余待筛选资源',complete?number(available.length):'—']].map(([name,value])=>`<div><span>${name}</span><strong>${value}</strong></div>`).join('');
+ const keepClients=$('#cross-keep-clients');
+ if(keepClients)keepClients.innerHTML=clientList.map(c=>{const set=crossKeptByClient[c.id]||new Set();return `<button type="button" role="tab" class="keep-client-tab${c.id===crossKeepClient?' active':''}" aria-selected="${c.id===crossKeepClient}" data-keep-client="${esc(c.id)}" title="设置「${esc(c.name)}」的保留站点">${esc(c.name)}<span>${set.size?set.size+' 站':'未设置'}</span></button>`;}).join('');
+ $('#cross-kept-sites').innerHTML=kept.size?[...kept].map(id=>{const site=data?.sites.find(s=>s.id===id);return `<button type="button" class="kept-site-chip" data-unkeep-site="${esc(id)}" title="点击取消保留 ${esc(site?.name||id)}" aria-label="撤销保留 ${esc(site?.name||id)}">${site?siteIcon(site):''}<span>${esc(site?.name||id)}</span></button>`;}).join(''):`<span class="muted">${esc(activeClient.name)} 尚未选择保留站点，当前不会排除该下载器的资源</span><button type="button" class="button small" data-open-site-picker>选择保留站点</button>`;
  $('.cross-kept-area').classList.toggle('is-empty',!kept.size);
- $('#cross-site-count').textContent=`已保留 ${kept.size} 个站点 · ${pool.sites.length} 个站点仍有待筛选资源`;
+ const officialBox=$('#cross-keep-official');
+ if(officialBox)officialBox.checked=crossKeepOfficial;
+ const officialHint=$('#cross-keep-official-hint');
+ if(officialHint)officialHint.textContent=crossKeepOfficial?'已开启：所选站点里只有官种受保护，非官种可被清理':'开启后非官种不再受保留站点保护';
+ $('#cross-site-count').textContent=`${activeClient.name}：已保留 ${kept.size} 个站点 · ${pool.sites.length} 个站点仍有待筛选资源`;
  const pickerDetails=$('.cross-picker-options');
  if(pickerDetails&&complete&&pool.sites.length===0&&pickerDetails.open){pickerDetails.open=false;}
  const pickerSub=$('#cross-picker-subtitle');
- if(pickerSub&&complete&&pool.sites.length===0)pickerSub.textContent='全部站点已加入保留范围';
- $('#cross-site-remainder').textContent=`${complete?`已隐藏 ${pool.covered} 个已被保留站点完全覆盖的站点。`:''}关联占用随保留选择实时更新；不同站点共享部分不可相加。Tracker 为该站全部地址数。${pool.sites.some(s=>s.unmeasured)?' 未统计不等于零；* 表示部分目录未统计，仅显示已统计占用。':''}`;
- const saved=new Set(policy?.resource_keep_sites||[]),dirty=saved.size!==kept.size||[...kept].some(s=>!saved.has(s));
- $('#cross-save-sites').disabled=busy||!dirty;$('#cross-site-memory').textContent=dirty?'筛选已生效；可记住这些站点，下次自动沿用。':'已记住保留站点。';
+ if(pickerSub&&complete&&pool.sites.length===0)pickerSub.textContent=`${activeClient.name} 的全部站点已加入保留范围`;
+ $('#cross-site-remainder').textContent=`${complete?`当前下载器：${activeClient.name}；已隐藏 ${pool.covered} 个已被保留站点完全覆盖的站点。`:''}关联占用随保留选择实时更新；不同站点共享部分不可相加。Tracker 为该站全部地址数。${pool.sites.some(s=>s.unmeasured)?' 未统计不等于零；* 表示部分目录未统计，仅显示已统计占用。':''}`;
+ const savedBy=policy?.resource_keep_sites_by_client||{},savedGlobal=policy?.resource_keep_sites||[];
+ const dirtySites=clientList.some(c=>{const cur=crossKeptByClient[c.id]||new Set(),saved=Object.prototype.hasOwnProperty.call(savedBy,c.id)?(savedBy[c.id]||[]):savedGlobal;return cur.size!==saved.length||saved.some(id=>!cur.has(id));})||Object.keys(savedBy).some(id=>!crossKeptByClient[id]&&(savedBy[id]||[]).length);
+ const dirty=dirtySites||Boolean(policy?.keep_official_only)!==crossKeepOfficial;
+ $('#cross-save-sites').disabled=busy||!dirty;$('#cross-site-memory').textContent=dirty?'筛选已生效；可记住全部下载器的保留站点，下次自动沿用。':'已记住各下载器的保留站点。';
  $('#cross-save-sites').textContent=dirty?'记住选择':'已记住';$('#cross-save-sites').title=$('#cross-site-memory').textContent;
  $('#cross-sites-none').disabled=busy||!kept.size;
  for(const id of ['cross-sites-all','cross-sites-invert'])$('#'+id).disabled=busy||!complete;
  $('#cross-scan-details').disabled=busy;$('#cross-scan-disk').disabled=busy||!complete;
  if(!$('#page-crossseed').classList.contains('hidden')){
-  renderReleaseFilters(groups);renderCrossSiteGrid(pool.sites);ensureCrossTables(groups);
+  renderReleaseFilters(groups);renderClientFilterOptions(clientList);renderCrossSiteGrid(pool.sites);ensureCrossTables(groups);
   if(crossTableReady){if(crossRenderedResources!==groups){crossRenderedResources=groups;crossTable.replaceData(crossGridRows(groups)).then(()=>{applyCrossTableFilters();refreshCrossSelectionRows();});}else{applyCrossTableFilters();refreshCrossSelectionRows();}}
  }
  updateCrossSummary();
  renderCrossTools();
  if(typeof renderKeepOptimizer==='function')renderKeepOptimizer();
 }
+function renderClientFilterOptions(clientList){
+ const select=$('#cross-client-filter');if(!select)return;
+ const current=crossColumnFilters.clients?.values?.[0]||'';
+ const options=[['','全部下载器'],...clientList.map(c=>[c.id,c.name])];
+ if(current&&!options.some(([id])=>id===current))options.push([current,current]);
+ const html=options.map(([id,label])=>`<option value="${esc(id)}">${esc(label)}</option>`).join('');
+ if(select.innerHTML!==html)select.innerHTML=html;
+ select.value=current;
+}
 function sharingDetail(g){
  const reused=isReusedResource(g);
  return `<section class="sharing-detail"><strong>${reused?'复用做种':'独立任务'}</strong><p>${reused?'关联任务共用全部或部分文件，统一作为一组展示。保留任一关联站点会隐藏整组；删除前核对所有保留任务的引用。代表名称可能无法概括组内所有内容。':'只有一个任务；同一任务也可能包含多个站点的 tracker。'}</p><div class="sharing-metrics"><span>去重占用 <b>${measuredStorage(g)==null?'未统计':bytes(measuredStorage(g))}</b></span><span>累计上传合计 <b>${bytes(g.uploaded)}</b></span><span>${number(g.unique_files)} 个种子文件</span></div><small>${storageNote(g)}。占用按扫描范围内的实际文件计一次；上传取下载器累计值，关联任务相加。文件关系来自路径及已扫描硬链接，不校验内容。</small>${g.shared_samples?.length?`<details><summary>查看共用文件示例</summary>${g.shared_samples.map(f=>`<div class="sharing-sample"><code>${esc(f.path)}</code><span>${f.task_count} 个任务</span></div>`).join('')}</details>`:''}</section>`;
 }
 let resourceDetailState={id:'',query:'',page:1};
+function taskOfficialBadge(t){
+ const sites=taskOfficialSites(t);
+ if(sites.length)return `<span class="official-badge" title="官种：发布组属于当前做种站点">官种 · ${esc(sites.map(siteName).join(' / '))}</span>`;
+ const info=typeof releasePresentation==='function'?releasePresentation(t?.release):null;
+ const origin=info?.owners?.length?info.owners.map(o=>o.label).join(' / '):'';
+ return `<span class="official-cross" title="${esc(origin?'非官种：跨站辅种，原发布站为 '+origin:'非官种：未识别到官方发布组')}">非官种${origin?' · 原发布 '+esc(origin):''}</span>`;
+}
 function resourceMemberRows(members,query){
  const q=query.trim().toLowerCase();
  return members.filter(t=>!q||[t.name,t.media?.title,t.save_path,t.content_path,t.tags,t.sites.map(siteName).join(' ')].join(' ').toLowerCase().includes(q));
@@ -357,7 +465,7 @@ function openCrossGroup(id,resume=false){
  modal('资源关联的做种任务',`${!canSelectCross(g)?`<div class="info-box">${esc(g.reason)}</div>`:''}${releaseDetail(g.release)}${sharingDetail(g)}<p class="muted">${number(g.task_count)} 个任务 · ${number(g.site_count)} 个站点 · 按累计上传排序。上传量来自各下载器任务，多 tracker 任务无法按站点拆分。</p><input id="resource-task-search" type="search" aria-label="搜索关联任务" placeholder="搜索任务名、站点、标签或路径" value="${esc(state.query)}"><div class="table-scroll resource-members-scroll"><table class="resource-members-table"><thead><tr><th>下载器 / 站点</th><th>任务 / 保存位置</th><th>文件数</th><th>累计上传</th><th>分享率</th><th>做种天数</th></tr></thead><tbody id="resource-task-body"></tbody></table></div><div class="station-task-pages"><span id="resource-task-count"></span><button id="resource-task-prev" class="button small">上一页</button><button id="resource-task-next" class="button small">下一页</button></div>`, 'resource-tasks-dialog');
  const render=()=>{
   const rows=resourceMemberRows(members,state.query),pages=Math.max(1,Math.ceil(rows.length/50));state.page=Math.min(state.page,pages);
-  $('#resource-task-body').innerHTML=rows.slice((state.page-1)*50,state.page*50).map(t=>`<tr><td><span class="client-tag">${esc(downloaderName(t))}</span><div>${esc(t.sites.map(siteName).join(' · '))}</div></td><td><button class="task-name" data-inspect="${esc(t.hash)}" data-from-group="${esc(id)}">${esc(t.media?.title||t.name)}</button>${!t.selectable?` <span class="tag amber">不可清理：${esc(t.state||'未完成/异常')}${t.progress!=null&&t.progress<0.9999?' · '+(t.progress*100).toFixed(1)+'%':''}</span> <button type="button" class="text-button" data-remove-stuck-hash="${esc(t.hash)}" data-remove-stuck-client="${esc(t.client_id||(t.hash.startsWith('tr:')?'transmission':'qb'))}" title="仅从下载器移除此未完成/异常任务，保留硬盘文件">仅移除任务</button>`:''}${officialBadge(releasePresentation(t.release))}${t.media?`<div><button class="text-button media-button" data-media="${esc(t.media.key)}">${t.media.status==='suggested'?'确认候选中文名':'匹配 / 校对中文名'} ↗</button></div>`:''}<div class="path-value">${esc(t.content_path||t.save_path)}</div></td><td>${number(g.member_file_counts?.[t.hash])}</td><td class="metric-files">${bytes(t.uploaded)}</td><td>${t.ratio==null||t.ratio<0?'未知':t.ratio>=1e12?'∞':Number(t.ratio).toFixed(2)}</td><td class="metric-trackers">${t.seeding_time==null?'未知':(t.seeding_time/86400).toFixed(1)}</td></tr>`).join('')||empty('没有匹配的关联任务。',6);
+  $('#resource-task-body').innerHTML=rows.slice((state.page-1)*50,state.page*50).map(t=>`<tr><td><span class="client-tag">${esc(downloaderName(t))}</span><div>${esc(t.sites.map(siteName).join(' · '))}</div></td><td><button class="task-name" data-inspect="${esc(t.hash)}" data-from-group="${esc(id)}">${esc(t.media?.title||t.name)}</button>${!t.selectable?` <span class="tag amber">不可清理：${esc(t.state||'未完成/异常')}${t.progress!=null&&t.progress<0.9999?' · '+(t.progress*100).toFixed(1)+'%':''}</span> <button type="button" class="text-button" data-remove-stuck-hash="${esc(t.hash)}" data-remove-stuck-client="${esc(t.client_id||(t.hash.startsWith('tr:')?'transmission':'qb'))}" title="仅从下载器移除此未完成/异常任务，保留硬盘文件">仅移除任务</button>`:''}${taskOfficialBadge(t)}${t.media?`<div><button class="text-button media-button" data-media="${esc(t.media.key)}">${t.media.status==='suggested'?'确认候选中文名':'匹配 / 校对中文名'} ↗</button></div>`:''}<div class="path-value">${esc(t.content_path||t.save_path)}</div></td><td>${number(g.member_file_counts?.[t.hash])}</td><td class="metric-files">${bytes(t.uploaded)}</td><td>${t.ratio==null||t.ratio<0?'未知':t.ratio>=1e12?'∞':Number(t.ratio).toFixed(2)}</td><td class="metric-trackers">${t.seeding_time==null?'未知':(t.seeding_time/86400).toFixed(1)}</td></tr>`).join('')||empty('没有匹配的关联任务。',6);
   $('#resource-task-count').textContent=`${number(rows.length)} / ${number(g.task_count)} 个任务 · ${state.page} / ${pages} 页`;
   $('#resource-task-prev').disabled=state.page<=1;$('#resource-task-next').disabled=state.page>=pages;
  };
@@ -384,7 +492,10 @@ function openCrossGroup(id,resume=false){
  on('#resource-task-prev','click',()=>{state.page--;render();});on('#resource-task-next','click',()=>{state.page++;render();});render();
 }
 
-function resourceSelection(){return {resource_ids:[...crossSelected],keep_sites:[...(crossSites||[])],hashes:[],orphan_paths:[],allow_protected:true};}
+function resourceSelection(){
+ const byClient=crossKeptByClient?Object.fromEntries(Object.entries(crossKeptByClient).map(([id,set])=>[id,[...set]])):{};
+ return {resource_ids:[...crossSelected],keep_sites:[...(crossSites||[])],keep_sites_by_client:byClient,keep_official_only:crossKeepOfficial,hashes:[],orphan_paths:[],allow_protected:true};
+}
 function toggleResourceRow(id){if(busy||!canSelectCross(crossResources().find(g=>g.id===id)))return;crossSelected.has(id)?crossSelected.delete(id):crossSelected.add(id);resourceSelectionChanged();}
 function bindCrossSeed(){
  if(typeof ResizeObserver==='function')new ResizeObserver(updateCleanupInset).observe($('#cross-cleanup'));
@@ -401,19 +512,33 @@ function bindCrossSeed(){
  on('#cross-column-view','change',e=>{workbenchPreferences.columnView=e.target.value;saveWorkbenchPreferences();applyResourceColumns();});
  on('#cross-filter-chips','click',e=>{const b=e.target.closest('[data-clear-resource-filter]');if(!b)return;const key=b.dataset.clearResourceFilter;if(key==='@query')$('#cross-task-search').value='';else if(key==='@kind')$('#cross-kind').value='all';else if(key==='@selected')$('#cross-only-selected').checked=false;else delete crossColumnFilters[key];applyCrossTableFilters();});
  if($('#cross-focus'))on('#cross-focus','click',()=>{const focused=$('#page-crossseed').classList.toggle('focus-resources');$('#cross-focus').textContent=focused?'返回站点选择':'专注列表';$('#cross-focus').setAttribute('aria-pressed',String(focused));if(crossTableReady)crossTable.redraw(true);$('#cross-focus').scrollIntoView({block:'start'});});
- for(const [id,field]of [['cross-tag-filter','tags'],['cross-category-filter','categories'],['cross-client-filter','clients'],['cross-release-filter','release_origin'],['cross-format-filter','release_tags']])on('#'+id,'change',e=>{if(e.target.value)crossColumnFilters[field]={values:[e.target.value]};else delete crossColumnFilters[field];applyCrossTableFilters();});
+ for(const [id,field]of [['cross-tag-filter','tags'],['cross-category-filter','categories'],['cross-client-filter','clients'],['cross-official-filter','official'],['cross-release-filter','release_origin'],['cross-format-filter','release_tags']])on('#'+id,'change',e=>{if(e.target.value)crossColumnFilters[field]={values:[e.target.value]};else delete crossColumnFilters[field];applyCrossTableFilters();});
  on('#cross-site-search','input',()=>applyCrossTableFilters(true));
  on('#cross-reset-site-filters','click',()=>{crossSiteColumnFilters={};$('#cross-site-search').value='';$('#cross-site-group').value='all';applyCrossTableFilters(true);});
  on('#cross-site-grid','click',e=>{const b=e.target.closest('[data-cross-site]');if(!b||busy)return;crossSites.add(b.dataset.crossSite);crossSelectionChanged();});
+ on('#cross-keep-clients','click',e=>{const b=e.target.closest('[data-keep-client]');if(!b||busy)return;
+  const id=b.dataset.keepClient;if(!crossKeptByClient||!crossKeptByClient[id])return;
+  crossKeepClient=id;crossSites=crossKeptByClient[id];renderCrossSeed();
+ });
+ on('#cross-keep-official','change',e=>{if(busy){e.target.checked=crossKeepOfficial;return;}crossKeepOfficial=Boolean(e.target.checked);crossSelectionChanged();});
  on('#cross-site-group','change',()=>applyCrossTableFilters(true));
  on('#cross-site-sort','change',e=>{const [field,dir]=e.target.value.split(':');crossStationSort=[{field,dir}];applyCrossTableFilters(true);});
  on('#cross-site-numeric','input',e=>{const input=e.target;if(!input.dataset.siteBound||!input.validity.valid)return;const [field,bound]=input.dataset.siteBound.split(':');crossSiteColumnFilters[field]={...crossSiteColumnFilters[field],[bound]:input.value===''?null:Number(input.value)*(field==='amount'?1024**3:1)};const focus=input.dataset.siteBound;applyCrossTableFilters(true);document.querySelector(`[data-site-bound="${focus}"]`)?.focus();});
  on('#cross-kept-sites','click',e=>{if(e.target.closest('[data-open-site-picker]')){$('.cross-picker-options').open=true;$('#cross-site-search').focus();return;}const b=e.target.closest('[data-unkeep-site]');if(!b||busy)return;crossSites.delete(b.dataset.unkeepSite);crossSelectionChanged();});
- for(const [id,mode]of [['cross-sites-all','all'],['cross-sites-none','none'],['cross-sites-invert','invert']])on('#'+id,'click',()=>{if(busy)return;crossSites=mode==='all'?new Set(crossSiteUniverse):mode==='none'?new Set():invertChoices(crossSiteUniverse,crossSites);crossSelectionChanged();});
+ for(const [id,mode]of [['cross-sites-all','all'],['cross-sites-none','none'],['cross-sites-invert','invert']])on('#'+id,'click',()=>{if(busy)return;setActiveKept(mode==='all'?new Set(crossSiteUniverse):mode==='none'?new Set():invertChoices(crossSiteUniverse,crossSites));crossSelectionChanged();});
  on('#cross-sites-visible','click',()=>{if(busy)return;crossVisibleStations.forEach(s=>crossSites.add(s.id));crossSelectionChanged();});
- on('#cross-save-sites','click',async()=>{const value=await api('resource-sites',{sites:[...crossSites]});policy.resource_keep_sites=value.sites;activePlan=null;renderCrossSeed();toast('已记住想保留的站点。');});
+ on('#cross-save-sites','click',async()=>{
+  if(busy)return;
+  const by_client=Object.fromEntries(Object.entries(crossKeptByClient||{}).map(([id,set])=>[id,[...set]]));
+  const value=await api('resource-sites',{sites:[...crossSites],by_client,official_only:crossKeepOfficial});
+  policy.resource_keep_sites=value.sites||[...crossSites];
+  policy.resource_keep_sites_by_client=value.by_client||by_client;
+  policy.keep_official_only=value.official_only!==undefined?Boolean(value.official_only):crossKeepOfficial;
+  activePlan=null;renderCrossSeed();
+  toast(`已记住 ${Object.keys(by_client).length} 个下载器的保留站点${policy.keep_official_only?'（只保留官种）':''}。`);
+ });
  for(const id of ['cross-task-search','cross-only-selected','cross-kind'])on('#'+id,id==='cross-task-search'?'input':'change',()=>applyCrossTableFilters());
- on('#cross-reset-filters','click',()=>{crossColumnFilters={};$('#cross-task-search').value='';$('#cross-kind').value='all';$('#cross-only-selected').checked=false;applyCrossTableFilters();});
+ on('#cross-reset-filters','click',()=>{crossColumnFilters={};$('#cross-task-search').value='';$('#cross-kind').value='all';$('#cross-only-selected').checked=false;$('#cross-official-filter').value='';applyCrossTableFilters();});
  on('#cross-scan-details','click',()=>launch('details'));on('#cross-scan-disk','click',()=>launch('disk'));
  on('#cross-resource-table','change',e=>{const id=e.target.dataset.crossResource;if(!id||busy)return;const g=crossRows().find(g=>g.id===id);if(!canSelectCross(g))return;e.target.checked?crossSelected.add(id):crossSelected.delete(id);resourceSelectionChanged();});
  on('#cross-resource-table','click',e=>{const origin=e.target.closest('[data-resource-origin]');if(origin){openResourceOrigin(origin.dataset.resourceOrigin);return;}const b=e.target.closest('[data-cross-group]');if(b){openCrossGroup(b.dataset.crossGroup);return;}if(e.target.closest('input,button,a,select')||String(window.getSelection()).trim())return;const row=e.target.closest('[data-resource-row]');if(row)toggleResourceRow(row.dataset.resourceRow);});

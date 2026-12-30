@@ -959,9 +959,18 @@ def resource_sites(value: ResourceSites):
     with state.lock:
         idle_required()
         state.policy.resource_keep_sites = sorted(set(value.sites))
+        if value.by_client is not None:
+            state.policy.resource_keep_sites_by_client = {
+                str(client): sorted({str(site) for site in (sites or []) if str(site).strip()})[:1000]
+                for client, sites in value.by_client.items() if str(client).strip()
+            }
+        if value.official_only is not None:
+            state.policy.keep_official_only = bool(value.official_only)
         save('policy.json', state.policy.model_dump())
         state.plans.clear()
-    return {'sites': state.policy.resource_keep_sites}
+    return {'sites': state.policy.resource_keep_sites,
+            'by_client': state.policy.resource_keep_sites_by_client,
+            'official_only': state.policy.keep_official_only}
 
 
 @app.get('/api/filter-presets')

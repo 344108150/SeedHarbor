@@ -130,7 +130,7 @@ function evaluateKeptResources(resources,selectedSites,sitesMeta,opts={}){
      totalKeptMarginalB+=Math.max(0,Number(m.marginal_b)||0);
      keptActiveCount++;
     }
-    if(m.is_official)keptOfficial=true;
+    if(m.is_official||m.official)keptOfficial=true;
     if(m.seeders!=null&&Number.isFinite(Number(m.seeders))&&Number(m.seeders)>0){
      minKeptSeeders=Math.min(minKeptSeeders,Number(m.seeders));
     }
@@ -723,7 +723,7 @@ function renderKeepOptimizer(){
  emptyEl.classList.add('hidden');
  bodyEl.classList.remove('hidden');
 
- const resources=crossResources();
+ const resources=optimizerResources();
  const evaluated=getCachedEvaluation(resources,kept,data?.sites||[],data?.captured_at);
  const sim=getCachedSimulation(evaluated,kept,data?.sites||[]);
  optimizeLastResult=sim;
@@ -741,6 +741,15 @@ function renderKeepOptimizer(){
  ensureOptTable(rowsData);
 }
 
+let optResourceCache=null,optResourceSource=null,optResourceClient='';
+function optimizerResources(){
+ const all=crossResources(),client=typeof crossKeepClient!=='undefined'?crossKeepClient:'';
+ const source=typeof crossResourceCache!=='undefined'?crossResourceCache:all;
+ if(optResourceCache&&optResourceSource===source&&optResourceClient===client)return optResourceCache;
+ optResourceSource=source;optResourceClient=client;
+ optResourceCache=all.filter(g=>!Array.isArray(g.members)||!g.members.length||!client||g.members.some(t=>taskClientId(t)===client));
+ return optResourceCache;
+}
 function toggleOptimizeItem(id){
  if(!optimizeLastResult||busy)return;
  const item=optimizeLastResult.items.find(x=>x.id===id);
@@ -807,7 +816,9 @@ function initKeepOptimizerEvents(){
    const details=$('.cross-picker-options');if(details)details.open=true;
    $('#cross-site-search')?.focus();
   }else if(e.target.closest('#opt-use-saved-sites')){
-   crossSites=new Set(policy?.resource_keep_sites||[]);
+   const savedBy=policy?.resource_keep_sites_by_client||{};
+   const savedList=typeof crossKeepClient!=='undefined'&&Object.prototype.hasOwnProperty.call(savedBy,crossKeepClient)?(savedBy[crossKeepClient]||[]):(policy?.resource_keep_sites||[]);
+   if(typeof setActiveKept==='function')setActiveKept(new Set(savedList));else crossSites=new Set(savedList);
    crossSelectionChanged();
   }
  });

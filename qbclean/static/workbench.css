@@ -639,3 +639,15 @@ button.kept-site-chip:hover{background:var(--color-danger-bg);border-color:var(-
 @media(max-width:720px){.opt-weight-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:960px){.opt-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:720px){.opt-kpis{grid-template-columns:1fr}.opt-table-filters{margin-left:0;width:100%}.opt-table-filters input{flex:1;min-width:0}}
+
+/* Per-downloader keep sites & official-only option */
+.keep-client-tabs{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 8px}
+.keep-client-tab{display:inline-flex;align-items:center;gap:6px;padding:4px 9px;border:1px solid var(--border-default);border-radius:var(--radius-pill);background:transparent;color:var(--text-secondary);font-size:11px;line-height:16px;cursor:pointer}
+.keep-client-tab strong,.keep-client-tab span{font-weight:500}
+.keep-client-tab span{color:var(--text-tertiary);font-size:10px}
+.keep-client-tab:hover{border-color:var(--border-strong);color:var(--text-primary)}
+.keep-client-tab.active{background:var(--accent-pill-bg);border-color:var(--border-strong);color:var(--text-primary)}
+.keep-client-tab.active span{color:var(--text-secondary)}
+.cross-keep-official{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:8px;font-size:11px;color:var(--text-secondary)}
+.cross-keep-official .muted{font-size:10px;font-weight:400}
+.official-cross{display:inline-block;vertical-align:middle;padding:1px 5px;border-radius:4px;border:1px solid var(--border-default);color:var(--text-tertiary);background:transparent;font-size:10px;line-height:16px;white-space:nowrap}
