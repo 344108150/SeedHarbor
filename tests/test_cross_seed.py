@@ -128,6 +128,23 @@ def test_protected_member_blocks_resource_deletion_and_changed_group_id_requires
         make_plan(snapshot, Policy(), Selection(resource_ids=['old-group']))
 
 
+def test_changed_resource_group_id_maps_through_submitted_members():
+    snapshot = fixture_snapshot()
+    group, = analyze(snapshot, Policy())['cross_seed']['resources']
+    c = 'c' * 40
+    snapshot['torrents'].append({**snapshot['torrents'][0], 'hash': c, 'name': 'third'})
+    snapshot['files'][B].append({'name': 'second.mkv', 'size': 100})
+    snapshot['files'][c] = [{'name': 'second.mkv', 'size': 100}]
+    snapshot['trackers'].append({'id': 'third', 'host': 'c.pt', 'hashes': [c]})
+    snapshot['disk']['files'].append({**snapshot['disk']['files'][0], 'path': '/data/second.mkv', 'ino': 99})
+    grown, = analyze(snapshot, Policy())['cross_seed']['resources']
+    assert grown['id'] != group['id'] and set(group['hashes']) < set(grown['hashes'])
+    plan = make_plan(snapshot, Policy(), Selection(resource_ids=[group['id']], resource_members={group['id']: group['hashes']}))
+    assert sorted(plan['hashes']) == sorted(grown['hashes'])
+    with pytest.raises(ValueError, match='所选资源已不存在'):
+        make_plan(snapshot, Policy(), Selection(resource_ids=['gone'], resource_members={'gone': ['f' * 40]}))
+
+
 def test_same_path_conflicting_sizes_is_unknown_not_full_sharing():
     snapshot = fixture_snapshot()
     snapshot['files'][B][0]['size'] += 1

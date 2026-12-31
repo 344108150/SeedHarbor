@@ -1,6 +1,6 @@
 'use strict';
 
-let crossSites=null,crossSiteUniverse=new Set(),crossSelected=new Set(),crossSiteHosts=new Map();
+let crossSites=null,crossSiteUniverse=new Set(),crossSelected=new Set(),crossSelectedHashes=new Map(),crossSiteHosts=new Map();
 let crossKeptByClient=null,crossKeepClient='',crossKeepOfficial=false,crossSiteModes={},crossKeepInitialized=false;
 let crossTable=null,crossTableReady=false,crossVisibleStations=[],crossStationPool=[],crossStationSort=[{field:"profile",dir:"asc"}];
 let crossColumnFilters={},crossSiteColumnFilters={},crossResourceCache=null,crossResourceSource=null,crossTaskSource=null,crossSiteSource=null;
@@ -209,6 +209,8 @@ function refreshCrossSelectionRows(){
 function crossSelectionChanged(){activePlan=null;renderReadyPreview();renderCrossSeed();}
 function resourceSelectionChanged(){
  activePlan=null;renderReadyPreview();
+ const byId=new Map((crossResourceCache||[]).map(g=>[g.id,g]));
+ crossSelectedHashes=new Map([...crossSelected].filter(id=>byId.has(id)).map(id=>[id,byId.get(id).hashes]));
  if($('#cross-only-selected').checked)applyCrossTableFilters();
  refreshCrossSelectionRows();queueCrossSummary();
 }
@@ -412,7 +414,16 @@ function renderCrossSeed(){
  const clientResources=groups.filter(g=>!Array.isArray(g.members)||!g.members.length||g.members.some(t=>taskClientId(t)===crossKeepClient));
  const pool=remainingCrossSites(clientResources,data?.sites||[],kept,{isKept:g=>resourceKeptForClient(g,crossKeepClient,kept,crossKeepOfficial,crossSiteModes)});
  const available=groups.filter(g=>!resourceIsKept(g));
- const allowed=new Set(available.filter(canSelectCross).map(g=>g.id));crossSelected=new Set([...crossSelected].filter(id=>allowed.has(id)));
+ const allowed=new Set(available.filter(canSelectCross).map(g=>g.id));
+ // 资源组 id 由成员任务哈希派生，任务增减会改变 id；已选组找不到时按上次记录的成员哈希映射到新组，资源确实消失才丢弃选择。
+ const groupsById=new Map(groups.map(g=>[g.id,g])),byHash=new Map();
+ for(const g of groups)for(const h of (g.hashes||[]))byHash.set(h,g.id);
+ const resolvedSelected=new Set(),resolvedHashes=new Map();
+ for(const id of crossSelected){
+  const targets=groupsById.has(id)?[id]:[...new Set((crossSelectedHashes.get(id)||[]).map(h=>byHash.get(h)).filter(Boolean))];
+  for(const target of targets){if(!allowed.has(target))continue;resolvedSelected.add(target);resolvedHashes.set(target,groupsById.get(target).hashes);}
+ }
+ crossSelected=resolvedSelected;crossSelectedHashes=resolvedHashes;
  $('#cross-count').textContent=complete?number(groups.length):'';
  $('#cross-scan-details').textContent=complete?'同步列表变化':'读取资源列表';$('#cross-scan-disk').textContent=data?.disk_scanned?'核对磁盘变化':'扫描磁盘占用';
  $('#cross-readiness').textContent=data?.cache?.needs_refresh?(data.cache.refresh_reason||'数据需要更新，请同步下载器变化后继续审核。'):!complete?'先读取任务文件清单，才能按实际共用文件去重。':`每个下载器可单独设置保留站点${crossKeepOfficial?'（当前只保留官种）':''}；资源按所属下载器判断，命中保留站点即排除；完全被覆盖的站点自动隐藏。`;
@@ -511,7 +522,9 @@ function openCrossGroup(id,resume=false){
 
 function resourceSelection(){
  const byClient=crossKeptByClient?Object.fromEntries(Object.entries(crossKeptByClient).map(([id,set])=>[id,[...set]])):{};
- return {resource_ids:[...crossSelected],keep_sites:[...(crossSites||[])],keep_sites_by_client:byClient,keep_official_only:crossKeepOfficial,keep_site_modes:cleanSiteModes(),hashes:[],orphan_paths:[],allow_protected:true};
+ const byId=new Map((crossResourceCache||[]).map(g=>[g.id,g]));
+ const resource_members=Object.fromEntries([...crossSelected].map(id=>[id,(byId.get(id)&&byId.get(id).hashes)||crossSelectedHashes.get(id)||[]]).filter(([,hashes])=>hashes.length));
+ return {resource_ids:[...crossSelected],resource_members,keep_sites:[...(crossSites||[])],keep_sites_by_client:byClient,keep_official_only:crossKeepOfficial,keep_site_modes:cleanSiteModes(),hashes:[],orphan_paths:[],allow_protected:true};
 }
 function toggleResourceRow(id){if(busy||!canSelectCross(crossResources().find(g=>g.id===id)))return;crossSelected.has(id)?crossSelected.delete(id):crossSelected.add(id);resourceSelectionChanged();}
 function bindCrossSeed(){

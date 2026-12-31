@@ -157,6 +157,7 @@ class Selection(BaseModel):
     orphan_paths: list[str] = Field(default_factory=list)
     delete_task_files: bool = False
     resource_ids: list[str] = Field(default_factory=list)
+    resource_members: dict[str, list[str]] = Field(default_factory=dict)
     keep_sites: list[str] = Field(default_factory=list)
     keep_sites_by_client: dict[str, list[str]] = Field(default_factory=dict)
     keep_official_only: bool = False

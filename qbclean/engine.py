@@ -524,9 +524,21 @@ def make_plan(snapshot, policy, selection, observations=None, reference_resolver
         if selected or selection.orphan_paths:
             raise ValueError('资源清理请使用独立清单，不混入其他页面的任务或残留文件')
         groups = {g['id']: g for g in result['cross_seed']['resources']}
-        if any(i not in groups for i in selection.resource_ids):
-            raise ValueError('资源共用关系已变化，请重新筛选')
+        # 资源组 id 由成员任务哈希派生：预览前的自动同步若带来任务增减，组 id 会变化。
+        # 用提交时带上的成员哈希把旧选择映射到新组，避免已选资源因列表变动被整体拒绝。
+        by_hash = {h: g['id'] for g in groups.values() for h in g['hashes']}
+        members = selection.resource_members or {}
+        resource_ids = []
         for ident in selection.resource_ids:
+            targets = [ident] if ident in groups else [by_hash[h] for h in members.get(ident, ()) if h in by_hash]
+            for target in targets:
+                if target not in resource_ids:
+                    resource_ids.append(target)
+        if not resource_ids:
+            if any(members.get(i) for i in selection.resource_ids):
+                raise ValueError('所选资源已不存在（任务列表已变化），请刷新列表后重新筛选；未执行删除')
+            raise ValueError('资源共用关系已变化，请重新筛选')
+        for ident in resource_ids:
             group = groups[ident]
             if selection_keeps_resource(group['hashes'], task_by_hash, selection):
                 if selection.keep_official_only and 'all' not in (selection.keep_site_modes or {}).values():
