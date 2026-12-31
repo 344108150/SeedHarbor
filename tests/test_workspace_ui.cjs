@@ -439,6 +439,35 @@ test('explicit execute rejection unlocks actions but never reuses the old plan',
  h.handlers.get('#execute-button:click')({});await new Promise(r=>setImmediate(r));
  assert.equal(h.run('busy'),false);assert.equal(h.run('activePlan'),null);assert.equal(h.run('pendingExecution'),'');assert.match(h.node('#notice').textContent,/重新预览/);
 });
+test('execution shows a progress dialog with stage and counts, then closes it for the result',async()=>{
+ const h=executionHarness();
+ h.run(`globalThis.finishExecute=null;poll=async()=>{};api=()=>new Promise(r=>finishExecute=r);`);
+ h.handlers.get('#execute-button:click')({});
+ h.c.finishExecute({id:'exec1',kind:'execute',status:'running',message:'执行审核清单',started:Date.now()/1000});
+ await new Promise(r=>setImmediate(r));
+ assert.equal(h.node('#dialog-title').textContent,'正在执行清理');
+ assert.match(h.node('#dialog-body').innerHTML,/execute-progress/);
+ h.run("executeProgress({id:'exec1',kind:'execute',status:'running',message:'删除审核过且未发生变化的文件',started:Date.now()/1000-5,done:64,total:128});");
+ assert.equal(h.node('#execute-stage').textContent,'删除审核过且未发生变化的文件');
+ assert.match(h.node('#execute-count').textContent,/64 \/ 128/);
+ assert.match(h.node('#execute-count').textContent,/50%/);
+ assert.equal(h.node('#execute-progress').value,64);
+ h.run(`loadHistoryStats=async()=>{};reload=async()=>{};refreshStorage=()=>{};data={cache:{}};
+  api=async p=>p==='job'?{id:'exec1',kind:'execute',status:'done',plan_id:'reviewed',message:'完成'}:(p==='bootstrap'?{policy:policy}:{});
+  presentJobResult=async result=>{globalThis.resultCall=result;};`);
+ await h.run('pollJob()');
+ assert.equal(h.node('#dialog').open,false);
+ assert.equal(h.c.resultCall.kind,'execute');assert.equal(h.c.resultCall.id,'reviewed');
+});
+test('execute progress never replaces a dialog opened during submission',async()=>{
+ const h=executionHarness();
+ h.run(`globalThis.finishExecute=null;poll=async()=>{};api=()=>new Promise(r=>finishExecute=r);`);
+ h.handlers.get('#execute-button:click')({});
+ h.run("modal('其他详情','保留')");
+ h.c.finishExecute({id:'exec1',kind:'execute',status:'running',message:'执行审核清单',started:Date.now()/1000});
+ await new Promise(r=>setImmediate(r));
+ assert.equal(h.node('#dialog-title').textContent,'其他详情');assert.equal(h.node('#dialog-body').innerHTML,'保留');
+});
 test('closed preview completion does not replace a newer dialog or lose the reviewed plan',async()=>{
  const h=harness();h.run(`setBusy=v=>busy=v;previewPending=true;busy=true;modal('预览进度','等待');previewSession=dialogSession();modal('其他详情','保留');api=async()=>({id:'ready',hashes:['a']});`);
  await h.run("pollPreview({id:'job',kind:'preview',status:'done',result_id:'ready'})");

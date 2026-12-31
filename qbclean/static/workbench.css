@@ -1,11 +1,12 @@
 /* Compact workspace: primary actions stay visible, supporting details unfold. */
-.preview-dialog{width:min(480px,calc(100vw - 24px));padding:20px}
+.preview-dialog,.execute-dialog{width:min(480px,calc(100vw - 24px));padding:20px}
 .preview-wait{display:grid;grid-template-columns:20px 1fr;gap:12px;align-items:center;font-size:13px}
 .preview-wait .spinner{width:16px;height:16px}
-.preview-wait #preview-elapsed{grid-column:2;color:var(--text-secondary);font-size:12px;font-variant-numeric:tabular-nums}
-.preview-wait progress,.preview-wait p,.preview-wait small{grid-column:1/-1;width:100%;margin:0}
-.preview-wait p,.preview-wait small{color:var(--text-secondary);line-height:1.7;font-size:12px}
-.preview-wait progress{height:4px;margin:4px 0}
+.preview-wait #preview-elapsed,.preview-wait #execute-elapsed{grid-column:2;color:var(--text-secondary);font-size:12px;font-variant-numeric:tabular-nums}
+.preview-wait progress,.preview-wait p,.preview-wait small,.preview-wait .progress-count{grid-column:1/-1;width:100%;margin:0}
+.preview-wait p,.preview-wait small,.preview-wait .progress-count{color:var(--text-secondary);line-height:1.7;font-size:12px}
+.preview-wait .progress-count{font-variant-numeric:tabular-nums;line-height:1.4}
+.preview-wait progress{height:6px;margin:4px 0}
 /* One search/plan row, followed by selection tools. Secondary filters expand inline. */
 .resource-toolbar{display:flex;align-items:center;gap:8px;padding:12px;border-bottom:1px solid var(--border-subtle);flex-wrap:wrap}
 .resource-search{position:relative;flex:1 1 240px;min-width:160px}

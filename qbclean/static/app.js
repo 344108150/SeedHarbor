@@ -8,7 +8,7 @@ const names={overview:'总览',sites:'全部站点','site-manager':'站点管理
 const groupNames={idle:'长期无传输',cumulative:'累计表现低',large:'大体积低回报',anomaly:'异常',exit:'整站清退'};
 let appReady=false,connectionConfig=null,catalogInfo=null;
 let token='', data=null, policy=null, page='overview', diskPage=1;
-let policySaving=false,savedSitePolicy=null,previewPending=false,previewSession=null,dialogRevision=0,accessMode='local';
+let policySaving=false,savedSitePolicy=null,previewPending=false,previewSession=null,executeSession=null,dialogRevision=0,accessMode='local';
 let pendingExecution='',pageRevision=0,jobResultView=null,readyResult=null,pollInFlight=null,jobGeneration=0,jobSubmissionPending=false;
 let selected=new Set(),orphans=new Set(),activePlan=null,busy=false,toastTimer,pollTimer,lastJobId='';
 const PAGE_SIZE=75;
@@ -421,13 +421,18 @@ async function pollJob(){
   }
   if(job?.kind==='preview'&&(job.status==='running'||previewPending||lastJobId===job.id)){await pollPreview(job);return;}
   if(job?.status==='running'){
-   lastJobId=job.id;setBusy(true);$('#job').classList.remove('hidden');$('#job-message').textContent=job.message;$('#job-number').textContent=job.total?`${number(job.done)} / ${number(job.total)}`:'处理中';
+   lastJobId=job.id;setBusy(true);$('#job').classList.remove('hidden');$('#job-message').textContent=job.message;
+   const percent=job.total?` · ${Math.min(100,Math.floor(job.done/job.total*100))}%`:'';
+   $('#job-number').textContent=job.total?`${number(job.done)} / ${number(job.total)}${percent}`:'处理中';
    const cancelBtn=$('#job-cancel');if(cancelBtn){cancelBtn.disabled=Boolean(job.cancelling);cancelBtn.textContent=job.cancelling?'正在中断…':'中断';}
    if(job.total){$('#job-progress').max=job.total;$('#job-progress').value=job.done;}else $('#job-progress').removeAttribute('value');
+   if(job.kind==='execute'&&executeSession)executeProgress(job);
    pollTimer=setTimeout(poll,1800);return;
   }
   if(busy||(lastJobId&&job?.id===lastJobId)){
    $('#job').classList.add('hidden');
+   const hadExecuteProgress=Boolean(executeSession);
+   if(executeSession){executeSession.close();executeSession=null;}
    if(job?.kind==='diagnostics'){notice(job.status==='error'?job.message:'');
    }else if(job?.kind==='update'){
     notice(job.status==='error'?job.message:'');await refreshUpdates();
@@ -441,7 +446,7 @@ async function pollJob(){
    }
    lastJobId='';setBusy(false);jobResultView=null;
    if(job?.kind==='diagnostics'&&job.status!=='error')await presentJobResult({kind:'diagnostics'},view);
-   if(job?.plan_id&&['execute','verify','reconcile'].includes(job.kind)){await presentJobResult({kind:job.kind,id:job.plan_id},view);if(job.kind==='execute')refreshStorage(true);}
+   if(job?.plan_id&&['execute','verify','reconcile'].includes(job.kind)){await presentJobResult({kind:job.kind,id:job.plan_id},hadExecuteProgress?backgroundView():view);if(job.kind==='execute')refreshStorage(true);}
   }
  }catch(e){
   if(generation!==jobGeneration){pollTimer=setTimeout(poll,0);return;}
@@ -584,6 +589,19 @@ function unmeasuredReviewHtml(plan){
 }
 function canConfirmCleanup(plan,text,confirmed,scopeConfirmed=false){return text==='确认清理'&&(!(plan.overridden_tasks||[]).length||confirmed)&&(!(plan.unmeasured_files||[]).length||scopeConfirmed)&&Boolean(plan.hashes.length||plan.files.length);}
 function renderReadyPreview(){$('#ready-preview').classList.toggle('hidden',!activePlan||busy||previewPending);}
+function executeProgress(job){
+ if(executeSession&&!executeSession.current())return;
+ if(!executeSession){
+  modal('正在执行清理',`<div class="preview-wait" role="status" aria-live="polite"><span class="spinner"></span><strong id="execute-stage"></strong><span id="execute-elapsed"></span><progress id="execute-progress" aria-label="清理执行进度"></progress><span id="execute-count" class="progress-count"></span><p>正在按审核清单移除任务并删除文件，完成后自动打开核实结果。这期间请勿在下载器中增删任务、改名或移动文件。</p><small>可关闭此窗口，顶部进度条会继续显示；如需中止，请关闭窗口后点击顶部的“中断”。</small></div>`,'execute-dialog');
+  executeSession=dialogSession();
+ }
+ $('#execute-stage').textContent=job.message||'正在执行已审核清单…';
+ const seconds=Math.max(0,Math.floor(Date.now()/1000-(job.started||Date.now()/1000)));
+ $('#execute-elapsed').textContent=`已等待 ${seconds} 秒`;
+ const bar=$('#execute-progress'),count=$('#execute-count');
+ if(job.total){bar.max=job.total;bar.value=job.done;count.textContent=`进度 ${number(job.done)} / ${number(job.total)}（${Math.min(100,Math.floor(job.done/job.total*100))}%）`;}
+ else{bar.removeAttribute('value');count.textContent='当前步骤总量未知，完成后自动进入下一步';}
+}
 function previewProgress(job){
  if(previewSession&&!previewSession.current())return;
  if(!previewSession){modal('正在生成清理预览',`<div class="preview-wait" role="status" aria-live="polite"><span class="spinner"></span><strong id="preview-stage"></strong><span id="preview-elapsed"></span><progress id="preview-progress" aria-label="清理预览步骤"></progress><p>核对任务引用与待删文件信息，完成后自动打开审核清单。预览不会删除任务或文件。</p><small id="preview-wait-note"></small></div>`,'preview-dialog');previewSession=dialogSession();}
@@ -635,7 +653,9 @@ function showPlan(plan){
   submitting=true;button.disabled=true;activePlan=null;jobResultView=backgroundView();setBusy(true);
   $('#job').classList.remove('hidden');$('#job-message').textContent='正在提交已审核清单…';$('#job-number').textContent='';$('#job-progress').removeAttribute('value');
   try{
-   const job=await submitJobRequest('execute',request);session.close();clearCleanupSelection();renderSelection();lastJobId=job.id;await poll();
+   const job=await submitJobRequest('execute',request);
+   if(session.current()){session.close();executeSession=null;executeProgress(job);}
+   clearCleanupSelection();renderSelection();lastJobId=job.id;await poll();
   }catch(e){
    session.close();
    if(e.status>=400&&e.status<500){setBusy(false);$('#job').classList.add('hidden');notice('清理请求未获准：'+e.message+'。请重新预览后审核。');}
