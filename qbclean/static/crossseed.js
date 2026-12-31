@@ -339,11 +339,13 @@ function applyCrossTableFilters(station=false){
  renderResourceFilterChips();
  const table=crossTable;if(!crossTableReady)return;
  const query=$('#cross-task-search').value.trim().toLowerCase(),kind=$('#cross-kind').value,only=$('#cross-only-selected').checked,kept=crossSites||new Set();
- const keptKey=crossKeptByClient?JSON.stringify([Object.fromEntries(Object.entries(crossKeptByClient).map(([id,set])=>[id,[...set].sort()])),crossKeepOfficial]):[...kept].sort();
+ const keptKey=crossKeptByClient?JSON.stringify([Object.fromEntries(Object.entries(crossKeptByClient).map(([id,set])=>[id,[...set].sort()])),crossKeepOfficial,Object.entries(cleanSiteModes()).sort()]):[...kept].sort();
  const signature=resourceFilterSignature(query,kind,only,keptKey,crossSelected,crossColumnFilters);
  if(crossFilterSource!==crossRenderedResources||crossFilterSignature!==signature){
   crossFilterSource=crossRenderedResources;crossFilterSignature=signature;
-  table.setFilter(g=>!resourceIsKept(g)&&(!query||g.search.includes(query))&&(!only||crossSelected.has(g.id))&&matchesResourceKind(g,kind)&&matchesCrossColumns(g,crossColumnFilters));
+  // 表格行不含 members，直接传 resourceIsKept 会退化成「整站保留」并忽略仅官种/站点模式；先按完整资源算出应显示的 id。
+  const visibleIds=new Set(crossResources().filter(g=>!resourceIsKept(g)).map(g=>g.id));
+  table.setFilter(g=>visibleIds.has(g.id)&&(!query||g.search.includes(query))&&(!only||crossSelected.has(g.id))&&matchesResourceKind(g,kind)&&matchesCrossColumns(g,crossColumnFilters));
  }
  const filters=station?crossSiteColumnFilters:crossColumnFilters;
  for(const column of table.getColumns())column.getElement().classList.toggle('column-filter-active',Boolean(filters[column.getField()]));
