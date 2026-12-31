@@ -108,6 +108,13 @@ class _MultiNASClient:
 
     _ROUTE_KEYS = ('paths', 'roots', 'directories', 'files', 'volumes', 'excludes',
                    'hard_excludes', 'approved_paths', 'approved_directories', 'retained_paths')
+    # Every remote operation reads one non-empty list as its work items. A host that owns
+    # only shared context (roots, excludes, reference paths) but no work items must not be
+    # contacted: its worker would fail with a missing-key error before doing anything.
+    _WORK_KEYS = {'check': 'files', 'delete': 'files', 'rmdir': 'directories', 'scan': 'roots',
+                  'space': 'volumes', 'capacity': 'paths', 'diagnose': 'paths',
+                  'resolve_refs': 'paths', 'inspect_files': 'paths', 'inspect_outcomes': 'paths'}
+    _ROOT_CONTEXT = {'check', 'delete', 'rmdir', 'inspect_files'}
 
     def __init__(self, routes, primary_key=''):
         self.routes = routes
@@ -135,6 +142,7 @@ class _MultiNASClient:
             return {self.primary_key: request}
         prefixes = [key for key in self.routes if key]
         parts = {key: {} for key in self.routes}
+        shared = {}
         any_routed = False
         for key, value in request.items():
             if key in self._ROUTE_KEYS and isinstance(value, list):
@@ -155,13 +163,27 @@ class _MultiNASClient:
                     if items:
                         parts[route][key] = items
             else:
-                parts[self.primary_key][key] = value
+                # Operation options (op, capture_space, ...) apply to every contacted host.
+                shared[key] = value
         if not any_routed:
             return {self.primary_key: request}
+        op = request.get('op')
+        work_key = self._WORK_KEYS.get(op)
         out = {}
         for route, body in parts.items():
-            if body and (any(k in body for k in self._ROUTE_KEYS) or body.get('op') == 'probe'):
-                out[route] = {**body, 'op': request.get('op')}
+            if not body:
+                continue
+            if work_key:
+                if not body.get(work_key):
+                    continue
+            elif not any(k in body for k in self._ROUTE_KEYS):
+                continue
+            merged = {**shared, **body, 'op': op}
+            if op in self._ROOT_CONTEXT and not merged.get('roots'):
+                # Files owned by this host may live below a root that was routed elsewhere
+                # (for example through a path mapping); validation still needs every root.
+                merged['roots'] = list(request.get('roots') or ())
+            out[route] = merged
         return out
 
     def __enter__(self):
@@ -187,7 +209,15 @@ class _MultiNASClient:
                 if isinstance(value, list):
                     merged.setdefault(key, []).extend(value)
                 elif isinstance(value, dict):
-                    merged.setdefault(key, {}).update(value)
+                    if key == 'space' and isinstance(merged.get(key), dict):
+                        # Capacity samples from several hosts must stay side by side;
+                        # a plain dict update would drop every host except the last one.
+                        target = merged[key]
+                        for inner in ('volumes', 'errors'):
+                            target.setdefault(inner, []).extend(value.get(inner) or [])
+                        target['checked_at'] = max(target.get('checked_at', 0), value.get('checked_at', 0))
+                    else:
+                        merged.setdefault(key, {}).update(value)
                 elif key == 'checked_at':
                     merged[key] = max(merged.get(key, 0), value)
                 else:
